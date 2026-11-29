@@ -11,7 +11,7 @@
   import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
   import "@xterm/xterm/css/xterm.css";
   import { writePane, resizePane, subscribePane, type PaneId } from "./ipc";
-  import { handleKey } from "./keymap";
+  import { handleKey, IS_MAC } from "./keymap";
   import { adjustFontSize, settings, setShowComposer } from "./settings.svelte";
   import { themeById } from "./themes";
   import {
@@ -20,7 +20,9 @@
     registerComposerFocus,
     broadcast,
     broadcastTargets,
+    recordCommand,
   } from "./state.svelte";
+  import LastInputStrip from "./LastInputStrip.svelte";
 
   export interface MenuAction {
     label: string;
@@ -52,17 +54,26 @@
   // limits: a ↑-recalled line arrives on the OUTPUT stream (not here), so it
   // shows the previous captured value, and heavy in-line editing (arrows)
   // reconstructs only approximately.
-  let lastInput = $state("");
-  let inputBuf = ""; // in-progress line; committed to lastInput on plain Enter
+  //
+  // Every committed command is also kept: the strip is a one-line summary of a
+  // log that lives in state.svelte's `paneCommands` (module scope, keyed by
+  // pane id — a split remounts this component, so a log held here would be
+  // wiped by it). The strip itself, and unfolding that log, is
+  // LastInputStrip.svelte, which the chat view shows too.
+  let inputBuf = ""; // in-progress line; committed to the log on plain Enter
   let inPaste = false; // inside a bracketed-paste block (\x1b[200~ … \x1b[201~)
 
   function commitLine() {
     const t = inputBuf.trim();
     inputBuf = "";
-    // Ignore trivial confirmations so the chip keeps the last *real* command.
+    // Ignore trivial confirmations so the strip keeps the last *real* command.
     if (!t || t.length <= 1 || /^(y|n|yes|no|\d{1,3})$/i.test(t)) return;
-    lastInput = t;
+    recordCommand(pane, t);
   }
+
+  // The strip's unfolded log is capped at 45% of the pane. .term-stack is
+  // pinned to the pane (absolute; inset: 0), so its height is the pane's.
+  let paneH = $state(0);
 
   function trackInput(data: string) {
     let i = 0;
@@ -512,6 +523,32 @@
         extendKeyboardSelection(e.key);
         return false;
       }
+      // macOS 관례의 클립보드 키 — Cmd+C / Cmd+V / Cmd+X.
+      //
+      // 네이티브로 기대지 못한다: 창에 Edit 메뉴가 없어 Cmd 조합에 걸린 시스템
+      // 키 등가물이 없고, 설령 Paste가 와도 Cmd+C 쪽은 xterm의 선택이 DOM
+      // 선택이 아니라 캔버스 위 자체 모델이라 WebKit이 복사할 것을 못 찾는다.
+      // 그래서 Ctrl 경로와 똑같이 Rust 클립보드로 직접 처리한다. 우클릭 메뉴가
+      // 되는데 단축키만 안 되던 이유가 이것이다.
+      if (e.type === "keydown" && IS_MAC && e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.code === "KeyC" && term.hasSelection()) {
+          void copySelection().then(() => {
+            kbSel = null;
+            term.clearSelection();
+          });
+          return false;
+        }
+        if (e.code === "KeyV") {
+          // 브라우저 네이티브 paste가 한 번 더 붙는 것 방지
+          e.preventDefault();
+          void pasteClipboard();
+          return false;
+        }
+        if (e.code === "KeyX" && term.hasSelection()) {
+          void cutSelection();
+          return false;
+        }
+      }
       if (e.type === "keydown" && e.ctrlKey && e.shiftKey && !e.altKey) {
         // Terminal-convention clipboard keys, via the Rust clipboard
         // (navigator.clipboard is unreliable in WebKitGTK).
@@ -938,13 +975,13 @@
 
 <!-- 터미널 + 하단 입력창을 세로로 쌓는 스택. 입력창을 켜면 터미널이 그만큼
      짧아지므로(PTY도 함께 리사이즈) 가려지는 내용이 없다. -->
-<div class="term-stack" style="--cfs: {settings.fontSize}px; --clh: {Math.round(settings.fontSize * 1.45)}px">
-  {#if settings.showLastInput && lastInput}
-    <div class="last-input" aria-hidden="true" title={lastInput}>
-      <span class="li-label">직전 명령</span>
-      <span class="li-text" style="font-size: {settings.fontSize}px">{lastInput}</span>
-    </div>
-  {/if}
+<div
+  class="term-stack"
+  bind:clientHeight={paneH}
+  style="--cfs: {settings.fontSize}px; --clh: {Math.round(settings.fontSize * 1.45)}px"
+>
+  <!-- 210px: room for .wave-lab, which floats over the strip's right end. -->
+  <LastInputStrip {pane} areaHeight={paneH} rightPad="210px" />
 <div
   class="terminal-host"
   role="application"
@@ -1141,51 +1178,7 @@
     opacity: 0.35;
     cursor: default;
   }
-  /* Last-command bar — the user's most recent submitted command, pinned as a
-     full-width strip across the top of the pane. It is a ROW OF THE FLEX STACK
-     (not an overlay like it used to be), so it never covers terminal output:
-     the terminal shrinks by exactly this strip's height and the ResizeObserver
-     refits xterm and the PTY to match — same contract as .composer below it.
-     Hard newlines the user typed are kept (white-space: pre, capped at 4
-     lines); soft wrapping is off, so anything past the right edge is
-     ellipsized (hover for the full text). The wide right padding keeps the
-     text clear of .wave-lab, which floats over this strip's right end
-     (140px wave + 8px gap + 48px arc + 8px inset ≈ 204px). */
-  .last-input {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    /* 쉴 때 항상 1줄 — 첫 명령이 들어와도 아래 터미널 높이가 튀지 않는다. */
-    min-height: calc(var(--clh) + 8px);
-    padding: 3px 210px 4px 8px;
-    background: color-mix(in srgb, var(--surface-2) 96%, transparent);
-    border-bottom: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-    user-select: none;
-  }
-  .li-label {
-    flex: 0 0 auto;
-    font-size: 0.6rem;
-    font-weight: 700;
-    letter-spacing: 0.03em;
-    color: var(--accent);
-    opacity: 0.85;
-  }
-  .li-text {
-    flex: 1 1 auto;
-    min-width: 0;
-    /* font-size is set inline to track the terminal (prompt) font size. */
-    line-height: 1.35;
-    color: var(--text-2);
-    /* 내가 친 개행(Shift+Enter)은 그대로 살리고, 폭이 좁아서 생기는 자동
-       줄바꿈만 막는다. 한 줄이 폭을 넘치면 끝을 … 로 자른다. */
-    white-space: pre;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    /* 아주 긴 여러 줄 프롬프트가 터미널 높이를 다 먹지 않도록 4줄에서 멈춘다.
-       (1.35 는 바로 위 line-height) */
-    max-height: calc(4 * 1.35em);
-  }
+  /* The last-command strip and its log: LastInputStrip.svelte. */
   /* Activity widgets — the oscilloscope waveform (left) paired with the Arc
      Reactor core (right), in the pane's top-right corner. Above the terminal,
      below the hover toolbar/shockwave; never eat clicks. Both adapt in JS. */

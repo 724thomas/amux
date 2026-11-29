@@ -3,12 +3,14 @@
   "identifier": "default",
   "description": "enables the default permissions",
   "windows": [
-    "main"
+    "main",
+    "files"
   ],
   "permissions": [
     "core:default",
     "core:window:allow-set-fullscreen",
     "core:window:allow-is-fullscreen",
+    "core:window:allow-destroy",
     "opener:default",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"

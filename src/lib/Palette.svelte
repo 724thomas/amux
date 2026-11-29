@@ -4,7 +4,6 @@
   import { tick } from "svelte";
   import {
     closePane,
-    closeTab,
     focusPane,
     focusTab,
     focusWorkspace,
@@ -17,15 +16,19 @@
     activeWorkspace,
     broadcast,
     canRestoreSession,
+    confirmCloseTab,
+    historySearch,
     palette,
     focusTerm,
     paneLabel,
     restoreOffer,
     restorePreviousSession,
+    shownStatus,
     tabCreate,
     wsCreate,
   } from "./state.svelte";
   import { settings, setTheme, toggleShowComposer } from "./settings.svelte";
+  import { chatOpen, toggleChat } from "./chat/chat.svelte";
   import { THEMES } from "./themes";
 
   type Kind = "action" | "workspace" | "tab" | "pane" | "theme";
@@ -85,6 +88,14 @@
       hint: (settings.showComposer ?? true) ? "켜짐" : "꺼짐",
       run: toggleShowComposer,
     });
+    if (ap) {
+      out.push({
+        kind: "action",
+        label: chatOpen(ap) ? "💬 채팅 닫고 터미널로" : "💬 Claude 채팅 열기",
+        detail: "이 pane 에서 Claude Code 를 대화 화면으로 (Ctrl+Shift+M)",
+        run: () => toggleChat(ap),
+      });
+    }
     const aws = activeWorkspace();
     const at = activeTab();
     if (aws) {
@@ -96,7 +107,8 @@
       });
     }
     if (at) {
-      out.push({ kind: "action", label: "탭 닫기", detail: "Ctrl+W", run: () => void closeTab(at.id) });
+      // Same action as Ctrl+W, so the same question first.
+      out.push({ kind: "action", label: "탭 닫기", detail: "Ctrl+W", run: () => void confirmCloseTab(at) });
     }
     if (ap) {
       out.push({ kind: "action", label: "오른쪽으로 분할", run: () => void splitPane(ap, "horizontal") });
@@ -115,6 +127,12 @@
         run: () => void restorePreviousSession(),
       });
     }
+    out.push({
+      kind: "action",
+      label: "🕘 지난 대화 검색",
+      detail: "Ctrl+Shift+H — 지난 Claude 대화를 내용으로 찾아 읽습니다",
+      run: () => (historySearch.open = true),
+    });
     // Route through the sidebar prompt rather than creating one outright, so
     // every entry point asks for the workspace and first-tab names alike.
     out.push({
@@ -144,7 +162,7 @@
         kind: "pane",
         label: paneLabel(p.id),
         detail,
-        status: p.status,
+        status: shownStatus(p),
         run: () => void focusPane(p.id),
       });
     }

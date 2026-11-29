@@ -3,6 +3,8 @@
 import { tick } from "svelte";
 import { listen } from "@tauri-apps/api/event";
 import {
+  closeTab,
+  closeWorkspace,
   getSnapshot,
   restoreSession,
   type ResumeMode,
@@ -16,6 +18,10 @@ import {
   type WorkspaceId,
   type WorkspaceInfo,
 } from "./ipc";
+import { focusChat, initChats, pruneChats } from "./chat/chat.svelte";
+import { initPopout } from "./chat/popout.svelte";
+import { subs } from "./chat/subagentColumn.svelte";
+import { running } from "./chat/subagents";
 
 export const app = $state<{ snapshot: Snapshot | null }>({ snapshot: null });
 
@@ -37,6 +43,10 @@ function trackStatus(snap: Snapshot) {
     if (!prev || prev.status !== p.status) statusSince.set(p.id, { status: p.status, since: now });
   }
   for (const id of [...statusSince.keys()]) if (!seen.has(id)) statusSince.delete(id);
+  // A closed pane's command log has no reader left; drop it with its timer.
+  for (const id of Object.keys(paneCommands.log)) if (!seen.has(id)) delete paneCommands.log[id];
+  // Same for a closed pane's chat (the app already stopped its process).
+  pruneChats(seen);
 }
 
 // Each Terminal registers how to focus its xterm so that switching the
@@ -53,6 +63,14 @@ export function registerTermFocus(pane: PaneId, focus: () => void): () => void {
 
 /** Focus a pane's terminal (no-op while it isn't mounted/visible). */
 export function focusTerm(pane: PaneId | null | undefined) {
+  // A dialog that owns the keyboard keeps it. Every active-pane change lands
+  // here (snapshot listener, palette, sidebar), and one happening behind the
+  // close confirmation or the conversation search must not pull the keyboard
+  // out from under it. Both hand it back themselves when they close.
+  if (closeConfirm.open || historySearch.open) return;
+  // A pane showing a structured chat takes the keyboard in its composer; the
+  // terminal under it is inert and could not take it anyway.
+  if (focusChat(pane)) return;
   if (pane) termFocus.get(pane)?.();
 }
 
@@ -71,7 +89,34 @@ export function registerComposerFocus(pane: PaneId, toggle: () => void): () => v
 
 /** Hop the keyboard between a pane's composer and its terminal. */
 export function toggleComposerFocus(pane: PaneId | null | undefined) {
+  if (focusChat(pane)) return;
   if (pane) composerFocus.get(pane)?.();
+}
+
+// --- Per-pane command log ----------------------------------------------------
+// Every command the user actually submitted in a pane, oldest first. It lives
+// here (module scope, keyed by pane id) and NOT inside Terminal.svelte, because
+// a component's state dies with the component: splitting or drag-moving a pane
+// flips its tab's layout node from "leaf" to "split", which destroys the
+// PaneView/Terminal pair and mounts a fresh one. A log kept in the component
+// would be wiped by every split. Kept here, it survives.
+//
+// Bounded at CMD_LOG_CAP entries per pane: a log is a convenience, not a
+// transcript, and the terminal's own scrollback already holds the full history.
+const CMD_LOG_CAP = 200;
+
+export const paneCommands = $state<{ log: Record<PaneId, string[]> }>({ log: {} });
+
+/** Append one submitted command to a pane's log. Repeats are NOT collapsed:
+ *  sending the same prompt twice ("계속", "다시") is a real thing the user did
+ *  twice, and the log is meant to be every command, not a set of them. (A bare
+ *  extra Enter cannot slip in here anyway: commitLine clears its buffer first,
+ *  so the next Enter carries no text and never reaches this function.) */
+export function recordCommand(pane: PaneId, text: string) {
+  const log = paneCommands.log[pane] ?? [];
+  const next = [...log, text];
+  if (next.length > CMD_LOG_CAP) next.splice(0, next.length - CMD_LOG_CAP);
+  paneCommands.log[pane] = next;
 }
 
 function activeKey(snap: Snapshot | null): string {
@@ -87,6 +132,8 @@ let initialized = false;
 export async function initState() {
   if (initialized) return;
   initialized = true;
+  await initChats();
+  void initPopout();
   await listen<Snapshot>("state:snapshot", (event) => {
     const before = activeKey(app.snapshot);
     app.snapshot = event.payload;
@@ -175,8 +222,33 @@ export function activePane(): PaneId | null {
   return activeTab()?.active_pane ?? null;
 }
 
+/** The pane on screen in tab `tab`, once the snapshot has the tab. */
+export function paneOfTab(tab: string): PaneId | null {
+  for (const w of app.snapshot?.workspaces ?? []) {
+    const t = w.tabs.find((x) => x.id === tab);
+    if (t) return t.active_pane;
+  }
+  return null;
+}
+
+/** The pane on screen in workspace `ws`'s active tab, once the snapshot has it. */
+export function paneOfWorkspace(ws: string): PaneId | null {
+  const w = app.snapshot?.workspaces.find((x) => x.id === ws);
+  const t = w?.tabs.find((x) => x.id === w.active_tab);
+  return t?.active_pane ?? null;
+}
+
 export function paneInfo(id: PaneId): PaneInfo | null {
   return app.snapshot?.panes.find((p) => p.id === id) ?? null;
+}
+
+/** Whether a pane is on screen: its workspace and its tab are the shown ones
+ *  (every other one stays mounted under `display: none`). */
+export function paneOnScreen(id: PaneId): boolean {
+  const snap = app.snapshot;
+  const p = paneInfo(id);
+  if (!snap || !p || p.workspace !== snap.active_workspace) return false;
+  return snap.workspaces.find((w) => w.id === p.workspace)?.active_tab === p.tab;
 }
 
 /** Every pane in a split tree, left-to-right / top-to-bottom. */
@@ -207,13 +279,41 @@ export function tabPanes(tab: TabInfo): PaneId[] {
 export const statusRank = (s: string): number =>
   s === "waiting" ? 0 : s === "processed" ? 1 : s === "processing" ? 2 : s === "idle" ? 3 : 4;
 
+/** No line from a subagent for this long and it no longer counts as working:
+ *  a guard against one that died without its meta saying so (in two weeks of
+ *  real ones, the longest silence of a subagent that went on to finish was
+ *  39 minutes, and none was left unmarked). */
+const SUBAGENT_SILENCE_MS = 60 * 60_000;
+
+/** A subagent of the Claude in this pane is still working, as its subagent
+ *  column sees it (the column looks at every pane, hidden tabs included). */
+export function subagentsWorking(pane: PaneId): boolean {
+  const agents = subs.byPane[pane]?.agents;
+  // The clock only while one is running: done cards (they stay until the next
+  // message) would otherwise redo every tab's status each second.
+  if (!agents?.some(running)) return false;
+  const now = clock.now;
+  return agents.some((a) => running(a) && now - a.modifiedMs < SUBAGENT_SILENCE_MS);
+}
+
+/** A pane's status as every list shows it. The engine only hears the main
+ *  conversation's hooks: when its turn ends while subagents it sent off are
+ *  still working, it reads idle or processed there, yet Claude is waiting on
+ *  them, so it is working. Waiting (needs the person) and DONE (pinned by
+ *  the person) stay as they are. */
+export function shownStatus(p: PaneInfo): PaneInfo["status"] {
+  if ((p.status === "idle" || p.status === "processed") && subagentsWorking(p.id)) return "processing";
+  return p.status;
+}
+
 /** The most attention-hungry status among a tab's live panes — the tab's chip. */
 export function tabStatus(tab: TabInfo): PaneInfo["status"] | null {
   const ids = new Set(tabPanes(tab));
   let best: PaneInfo["status"] | null = null;
   for (const p of app.snapshot?.panes ?? []) {
     if (p.exited || !ids.has(p.id)) continue;
-    if (best === null || statusRank(p.status) < statusRank(best)) best = p.status;
+    const s = shownStatus(p);
+    if (best === null || statusRank(s) < statusRank(best)) best = s;
   }
   return best;
 }
@@ -250,6 +350,10 @@ export const broadcast = $state<{ on: boolean }>({ on: false });
 // Command Palette (Ctrl+Shift+P) open/closed. Transient.
 export const palette = $state<{ open: boolean }>({ open: false });
 
+// 지난 대화 검색 (Ctrl+Shift+H): search past Claude conversations and read one
+// in a read-only viewer. Transient.
+export const historySearch = $state<{ open: boolean }>({ open: false });
+
 // New-workspace title prompt: creating a workspace (via the sidebar "+" button
 // or Ctrl+Shift+N) always opens an inline title input first — no workspace is
 // created until the user confirms. Shared so both entry points drive the one
@@ -262,6 +366,81 @@ export const wsCreate = $state<{ open: boolean }>({ open: false });
 // created until the user confirms; a blank name falls back to the engine's
 // auto-name (`탭 N`). Transient.
 export const tabCreate = $state<{ workspace: WorkspaceId | null }>({ workspace: null });
+
+// --- Close confirmation ------------------------------------------------------
+// Closing a tab, a workspace or the window kills every terminal inside it, and
+// whatever agent was running there. A restore brings the arrangement and the
+// Claude conversations back, but a turn that was mid-flight is simply gone, and
+// Ctrl+W is also the shell's "delete a word" — easy to hit out of habit. So
+// every way of closing a tab or a workspace (shortcut, the tab's ×,
+// middle-click, sidebar menu, palette) and the window's own close ask first, in
+// this one dialog. Closing a single pane from its toolbar does not ask.
+// "확인" is the default: Enter confirms, Esc cancels. Transient.
+export const closeConfirm = $state<{ open: boolean; title: string; detail: string }>({
+  open: false,
+  title: "",
+  detail: "",
+});
+let settleCloseConfirm: ((ok: boolean) => void) | null = null;
+
+/** Show the dialog and wait for the answer. A request that arrives while the
+ *  dialog is already up (Ctrl+W held down, the window's × clicked twice) is
+ *  answered "no" instead of stacking a second dialog. */
+function askClose(title: string, detail: string): Promise<boolean> {
+  if (closeConfirm.open) return Promise.resolve(false);
+  closeConfirm.title = title;
+  closeConfirm.detail = detail;
+  closeConfirm.open = true;
+  return new Promise((resolve) => (settleCloseConfirm = resolve));
+}
+
+/** Where the dialog's buttons (and Enter / Esc) land. */
+export function answerClose(ok: boolean) {
+  closeConfirm.open = false;
+  const settle = settleCloseConfirm;
+  settleCloseConfirm = null;
+  settle?.(ok);
+}
+
+/** "터미널 N개가 …", plus how many of them have an agent busy or waiting. */
+function closeDetail(panes: PaneId[]): string {
+  const ids = new Set(panes);
+  const live = (app.snapshot?.panes ?? []).filter((p) => ids.has(p.id) && !p.exited);
+  const busy = live.filter((p) => {
+    const s = shownStatus(p);
+    return s === "processing" || s === "waiting";
+  }).length;
+  const base = `터미널 ${live.length}개가 모두 종료됩니다.`;
+  return busy > 0
+    ? `${base} 그중 ${busy}개는 에이전트가 작업 중이거나 입력을 기다리고 있습니다.`
+    : base;
+}
+
+export async function confirmCloseTab(tab: TabInfo) {
+  if (await askClose(`'${tab.name}' 탭을 닫을까요?`, closeDetail(tabPanes(tab)))) {
+    await closeTab(tab.id);
+  }
+}
+
+export async function confirmCloseWorkspace(ws: WorkspaceInfo) {
+  const panes = ws.tabs.flatMap((t) => tabPanes(t));
+  const detail = `탭 ${ws.tabs.length}개, ${closeDetail(panes)}`;
+  if (await askClose(`'${ws.name}' 워크스페이스를 닫을까요?`, detail)) {
+    await closeWorkspace(ws.id);
+  }
+}
+
+/** The window's own close (its × button, Alt+F4). Asks only when there is a
+ *  terminal to lose; an empty amux just closes. */
+export async function confirmQuit(): Promise<boolean> {
+  const snap = app.snapshot;
+  const live = (snap?.panes ?? []).filter((p) => !p.exited);
+  if (!snap || live.length === 0) return true;
+  const detail =
+    `워크스페이스 ${snap.workspaces.length}개의 ${closeDetail(live.map((p) => p.id))} ` +
+    "배치는 저장되어 다음 실행 때 복구할 수 있습니다.";
+  return askClose("amux 를 종료할까요?", detail);
+}
 
 // --- Dashboard (Mission Control) -------------------------------------------
 // A JARVIS-style full-screen overlay (Ctrl+Shift+A) showing every live agent
@@ -292,7 +471,7 @@ export function dashboardAgents(): AgentTile[] {
       name: paneLabel(p.id),
       workspace: ws?.name ?? "",
       workspaceId: p.workspace,
-      status: p.status,
+      status: shownStatus(p),
       since: statusSince.get(p.id)?.since ?? clock.now,
       branch: p.meta.git_branch ?? null,
       cwd: p.meta.cwd ?? null,
@@ -318,11 +497,12 @@ export function statusCounts(): {
   for (const p of snap.panes) {
     if (p.exited) continue;
     c.total++;
-    if (p.status === "processing") c.processing++;
-    else if (p.status === "waiting") c.waiting++;
-    else if (p.status === "processed") c.processed++;
-    else if (p.status === "idle") c.idle++;
-    else if (p.status === "done") c.done++;
+    const s = shownStatus(p);
+    if (s === "processing") c.processing++;
+    else if (s === "waiting") c.waiting++;
+    else if (s === "processed") c.processed++;
+    else if (s === "idle") c.idle++;
+    else if (s === "done") c.done++;
   }
   return c;
 }
@@ -343,13 +523,15 @@ export function attentionItems(): AttentionItem[] {
   const out: AttentionItem[] = [];
   for (const p of snap.panes) {
     if (p.exited) continue;
-    if (p.status === "waiting" || p.status === "processed") {
+    // Its turn ended but subagents still work: not finished, not listed.
+    const s = shownStatus(p);
+    if (s === "waiting" || s === "processed") {
       const wsName = snap.workspaces.find((w) => w.id === p.workspace)?.name ?? "";
       out.push({
         pane: p.id,
         name: paneLabel(p.id),
         workspace: wsName,
-        status: p.status,
+        status: s,
         since: statusSince.get(p.id)?.since ?? clock.now,
       });
     }
