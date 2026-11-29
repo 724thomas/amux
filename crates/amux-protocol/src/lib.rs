@@ -289,6 +289,31 @@ pub fn config_dir() -> std::path::PathBuf {
     }
 }
 
+/// The user's home folder, as Claude Code itself resolves it (Node's
+/// `os.homedir()`): `$HOME` on Unix, `%USERPROFILE%` on Windows.
+///
+/// Windows ignores `$HOME` for the same reason as [`config_dir`]: Git Bash and
+/// MSYS invent one for the shells they launch, while the app started from its
+/// shortcut has none at all. Reading `$HOME` there made every lookup under
+/// `~/.claude` fail with "no home directory" for the installed app.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.filter(|h| !h.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// Claude Code's state directory: `$CLAUDE_CONFIG_DIR` when set, else
+/// `~/.claude` (see [`home_dir`]). Transcripts (`projects/`), the live
+/// session registry (`sessions/`) and the credentials file all live here.
+pub fn claude_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    home_dir().map(|h| h.join(".claude"))
+}
+
 /// Canonical local-socket name both the app (server) and the `amux` CLI
 /// (client) feed to the `interprocess` crate, which maps it to the right
 /// OS primitive:

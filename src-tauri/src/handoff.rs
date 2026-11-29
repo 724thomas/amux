@@ -60,14 +60,31 @@ pub async fn term_claude_end(engine: State<'_, Arc<Engine>>, pane: PaneId, sessi
         .ok_or("이 pane 의 셸을 찾지 못했습니다")?;
     let home = home()?;
     let key = pane.to_string();
-    tauri::async_runtime::spawn_blocking(move || end_claude(&home, &key, shell, &session, Duration::from_secs(5)))
-        .await
-        .map_err(err)?
+    let engine = Arc::clone(engine.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let keys = |bytes: &[u8]| {
+            let _ = engine.write_pane(pane, bytes);
+        };
+        end_claude(&home, &key, shell, &session, Duration::from_secs(5), &keys)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// The pid is looked up here, under the pane's shell, never taken from the
 /// page: only a Claude Code registered for that pane can be ended.
-pub(crate) fn end_claude(home: &Path, key: &str, shell: u32, session: &str, wait: Duration) -> Result<(), String> {
+///
+/// `keys` types into the pane's terminal. Windows has no SIGTERM for a console
+/// program, so there Claude is first asked to quit the way a person would
+/// (`ask_to_quit`) and only force-ended if that does not take.
+pub(crate) fn end_claude(
+    home: &Path,
+    key: &str,
+    shell: u32,
+    session: &str,
+    wait: Duration,
+    keys: &dyn Fn(&[u8]),
+) -> Result<(), String> {
     let link = subagents::links_of(home, &[(key.to_string(), shell)])
         .remove(key)
         .ok_or("터미널에서 도는 Claude 를 찾지 못했습니다")?;
@@ -80,6 +97,10 @@ pub(crate) fn end_claude(home: &Path, key: &str, shell: u32, session: &str, wait
     let Some(start) = subagents::proc_start(link.pid) else {
         return Ok(()); // already gone
     };
+    let gone = || subagents::proc_start(link.pid).as_deref() != Some(start.as_str());
+    if ask_to_quit(&gone, keys) {
+        return Ok(());
+    }
     terminate(link.pid)?;
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
@@ -105,7 +126,47 @@ fn terminate(pid: u32) -> Result<(), String> {
     }
 }
 
-#[cfg(not(unix))]
+/// SIGTERM already lets Claude Code exit cleanly on Unix.
+#[cfg(not(windows))]
+fn ask_to_quit(_gone: &dyn Fn() -> bool, _keys: &dyn Fn(&[u8])) -> bool {
+    false
+}
+
+/// Quit Claude Code at its prompt with Ctrl+C, as a person would: a second
+/// Ctrl+C on an empty prompt exits, and a draft in the box takes one more (the
+/// first clears it), hence a second round. Exiting this way, rather than being
+/// killed, restores what Claude switched on in the terminal (bracketed paste,
+/// focus reporting, a hidden cursor) before the shell gets the pane back.
+/// Only reached while the registry says Claude waits for input.
+#[cfg(windows)]
+fn ask_to_quit(gone: &dyn Fn() -> bool, keys: &dyn Fn(&[u8])) -> bool {
+    for _round in 0..2 {
+        keys(b"\x03");
+        std::thread::sleep(Duration::from_millis(150));
+        keys(b"\x03");
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if gone() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    gone()
+}
+
+/// Force-end Claude and whatever it started (MCP servers, a running tool).
+/// Its transcript is on disk already, so the session can still be resumed.
+#[cfg(windows)]
+fn terminate(pid: u32) -> Result<(), String> {
+    if amux_core::win_proc::terminate_tree(pid) {
+        Ok(())
+    } else {
+        Err("터미널의 Claude 를 끝내지 못했습니다".into())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn terminate(_pid: u32) -> Result<(), String> {
     Err("이 운영체제에서는 지원하지 않습니다".into())
 }
@@ -448,22 +509,77 @@ mod tests {
         let wait = Duration::from_secs(3);
         reg("busy");
         assert_eq!(
-            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait),
+            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait, &|_| {}),
             Err("터미널의 Claude 가 일하는 중입니다".into())
         );
         reg("idle");
         assert_eq!(
-            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-0000000000ff", wait),
+            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-0000000000ff", wait, &|_| {}),
             Err("터미널의 Claude 가 다른 대화로 바뀌었습니다".into())
         );
         assert!(subagents::proc_start(child).is_some(), "still running after both refusals");
-        assert_eq!(end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait), Ok(()));
+        assert_eq!(end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait, &|_| {}), Ok(()));
         assert!(subagents::proc_start(child).is_none(), "gone once it returns");
         assert_eq!(
-            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait),
+            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait, &|_| {}),
             Err("터미널에서 도는 Claude 를 찾지 못했습니다".into()),
             "nothing left under the shell"
         );
+        let _ = shell.wait();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Windows: the same refusals, then Ctrl+C typed into the pane (twice per
+    /// round, two rounds) and, as the stand-in `ping` ignores the keys, the
+    /// whole tree force-ended.
+    #[cfg(windows)]
+    #[test]
+    fn ends_only_the_idle_claude_of_the_expected_session_on_windows() {
+        use std::cell::RefCell;
+        let mut shell = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let sh = shell.id();
+        let mut child = None;
+        for _ in 0..100 {
+            let kids = amux_core::win_proc::tree().descendants(sh);
+            if let Some(&pid) = kids.iter().find(|&&p| p != sh) {
+                child = Some(pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let child = child.expect("cmd started ping");
+        let start = subagents::proc_start(child).unwrap();
+        let home = temp_dir("end-win");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let reg = |status: &str| {
+            fs::write(
+                home.join("sessions").join(format!("{child}.json")),
+                format!(r#"{{"pid":{child},"sessionId":"ee9ffb79-0000-0000-0000-00000000000e","procStart":"{start}","status":"{status}","startedAt":5}}"#),
+            )
+            .unwrap();
+        };
+        let typed = RefCell::new(Vec::<u8>::new());
+        let keys = |b: &[u8]| typed.borrow_mut().extend_from_slice(b);
+        let wait = Duration::from_secs(3);
+        reg("busy");
+        assert_eq!(
+            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait, &keys),
+            Err("터미널의 Claude 가 일하는 중입니다".into())
+        );
+        reg("idle");
+        assert_eq!(
+            end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-0000000000ff", wait, &keys),
+            Err("터미널의 Claude 가 다른 대화로 바뀌었습니다".into())
+        );
+        assert!(typed.borrow().is_empty(), "nothing typed while refusing");
+        assert!(subagents::proc_start(child).is_some(), "still running after both refusals");
+        assert_eq!(end_claude(&home, "p", sh, "ee9ffb79-0000-0000-0000-00000000000e", wait, &keys), Ok(()));
+        assert_eq!(*typed.borrow(), b"\x03\x03\x03\x03", "two rounds of Ctrl+C before the force");
+        assert!(subagents::proc_start(child).is_none(), "gone once it returns");
+        let _ = amux_core::win_proc::terminate_tree(sh);
         let _ = shell.wait();
         let _ = fs::remove_dir_all(&home);
     }

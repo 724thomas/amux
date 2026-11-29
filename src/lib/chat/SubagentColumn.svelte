@@ -9,7 +9,7 @@
   import { settings } from "../settings.svelte";
   import { chatOf } from "./chat.svelte";
   import { useLinks, subLinks } from "./subagentLinks.svelte";
-  import { closeCard, forgetPane, poll, subs, type Source } from "./subagentColumn.svelte";
+  import { closeCard, forgetPane, poll, subs, type Source } from "./subagentColumn.svelte.js";
   import SubagentCard from "./SubagentCard.svelte";
 
   let { pane, chat }: { pane: PaneId; chat: boolean } = $props();

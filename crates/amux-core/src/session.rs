@@ -185,10 +185,10 @@ pub fn claude_transcript_exists(session_id: &str) -> bool {
     {
         return false;
     }
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+    let Some(claude) = amux_protocol::claude_dir() else {
         return false;
     };
-    let projects = PathBuf::from(home).join(".claude").join("projects");
+    let projects = claude.join("projects");
     let Ok(entries) = std::fs::read_dir(projects) else { return false };
     entries
         .filter_map(Result::ok)

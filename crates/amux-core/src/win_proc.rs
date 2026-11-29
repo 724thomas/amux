@@ -25,7 +25,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 /// How long one snapshot is reused. Shorter than the sweeper's one-second
@@ -140,6 +141,67 @@ fn started_at(pid: u32) -> u64 {
     }
 }
 
+/// When a *live* process started, as the raw FILETIME tick count — the very
+/// number Claude Code records as `procStart` in `~/.claude/sessions/<pid>.json`
+/// on Windows, so a registry file can be matched against the process that
+/// wrote it (a stale file or a recycled pid compares unequal).
+///
+/// `None` once the process has exited, even while someone still holds a handle
+/// to it: Windows keeps a dead process openable (and its times readable) until
+/// the last handle closes, and a caller waiting for a process to go must not
+/// see it linger.
+pub fn start_time(pid: u32) -> Option<u64> {
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: the handle is closed before returning; every out-param is an
+    // owned local.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE;
+        let mut created = FILETIME::default();
+        let (mut exit, mut kernel, mut user) = Default::default();
+        let timed = alive && GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        timed.then(|| (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+    }
+}
+
+/// `pid` is `ancestor` itself or runs somewhere below it, by a fresh-enough
+/// snapshot (see [`tree`]).
+pub fn is_descendant(pid: u32, ancestor: u32) -> bool {
+    tree().descendants(ancestor).contains(&pid)
+}
+
+/// End `pid` and everything it started, children first — the Windows stand-in
+/// for a signal, which console processes do not have. Uses a fresh snapshot so
+/// a child spawned a moment ago is not left behind. True if `pid` itself was
+/// terminated (or had already exited).
+pub fn terminate_tree(pid: u32) -> bool {
+    let tree = ProcTree::capture();
+    let mut all = tree.descendants(pid);
+    // `descendants` lists parents before children; end the leaves first so
+    // nothing gets a chance to respawn into a parent that is still alive.
+    all.reverse();
+    let mut root_done = false;
+    for p in all {
+        // SAFETY: the handle is closed before the next iteration.
+        let done = unsafe {
+            match OpenProcess(PROCESS_TERMINATE, false, p) {
+                Ok(handle) => {
+                    let ok = TerminateProcess(handle, 1).is_ok();
+                    let _ = CloseHandle(handle);
+                    ok
+                }
+                Err(_) => false,
+            }
+        };
+        if p == pid {
+            root_done = done || start_time(pid).is_none();
+        }
+    }
+    root_done
+}
+
 /// The shared snapshot and the moment it was taken.
 static CACHED: Mutex<Option<(Instant, Arc<ProcTree>)>> = Mutex::new(None);
 
@@ -252,5 +314,46 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &tree()), "second call re-enumerated");
         std::thread::sleep(SNAPSHOT_TTL + Duration::from_millis(50));
         assert!(!Arc::ptr_eq(&first, &tree()), "stale snapshot was reused");
+    }
+
+    /// `start_time` is what Claude Code writes as `procStart`, and it must
+    /// stop answering the moment the process exits — even though `Child`
+    /// still holds a handle that keeps the dead process openable.
+    /// `terminate_tree` takes the grandchild down with the child.
+    #[test]
+    fn start_time_tracks_life_and_terminate_tree_ends_the_subtree() {
+        // cmd -> ping: a "shell" with a running command under it.
+        let mut shell = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe");
+        let sh = shell.id();
+        let mut ping = None;
+        for _ in 0..100 {
+            if let Some(&p) = ProcTree::capture().children_of(sh).first() {
+                ping = Some(p);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ping = ping.expect("cmd started ping");
+
+        let started = start_time(sh).expect("live shell has a start time");
+        assert_eq!(started, started_at(sh), "same FILETIME as the sweeper reads");
+        assert!(start_time(ping).is_some());
+        assert!(ProcTree::capture().descendants(sh).contains(&ping));
+
+        assert!(terminate_tree(sh));
+        // TerminateProcess is asynchronous; give it a beat.
+        for _ in 0..100 {
+            if start_time(sh).is_none() && start_time(ping).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(start_time(sh), None, "shell still reads as alive");
+        assert_eq!(start_time(ping), None, "grandchild survived");
+        let _ = shell.wait();
     }
 }

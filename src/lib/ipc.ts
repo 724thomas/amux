@@ -1,5 +1,6 @@
 // Typed wrappers around Tauri commands. All engine mutations go through here.
 import { invoke, Channel } from "@tauri-apps/api/core";
+import { normPath } from "./chat/paths";
 
 export type PaneId = string;
 export type WorkspaceId = string;
@@ -331,7 +332,8 @@ export interface WorkFile {
   size: number;
 }
 
-export const workRoot = (cwd: string) => invoke<WorkRoot>("work_root", { cwd });
+export const workRoot = (cwd: string) =>
+  invoke<WorkRoot>("work_root", { cwd }).then((r) => ({ ...r, root: normPath(r.root) }));
 /** One folder level; `rel` "" is the root. */
 export const workList = (root: string, rel: string, git: boolean) =>
   invoke<WorkEntry[]>("work_list", { root, rel, git });

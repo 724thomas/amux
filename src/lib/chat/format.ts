@@ -1,19 +1,27 @@
 // Small text helpers for the chat view: one-line summaries of tool calls and
 // bounded previews of long inputs and outputs.
 
+import { normPath } from "./paths";
+
 type Input = Record<string, unknown>;
 
 const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
 
 /** `/home/me/x/y` → `~/x/y`. */
 /** A path for display: relative to `base` (the chat's folder) when inside it,
- *  else with the home folder written as `~`. */
+ *  else with the home folder written as `~`. Windows paths (`C:\Users\me\x`)
+ *  are compared, and shown, with `/` (see `normPath`). */
 export function shortPath(path: string, base: string | null = null): string {
+  path = normPath(path);
   if (base) {
+    base = normPath(base);
     const prefix = base.endsWith("/") ? base : base + "/";
     if (path.startsWith(prefix) && path.length > prefix.length) return path.slice(prefix.length);
   }
-  return path.replace(/^\/home\/[^/]+/, "~").replace(/^\/Users\/[^/]+/, "~");
+  return path
+    .replace(/^\/home\/[^/]+/, "~")
+    .replace(/^\/Users\/[^/]+/, "~")
+    .replace(/^[A-Z]:\/Users\/[^/]+/, "~");
 }
 
 function firstLine(text: string, max = 120): string {

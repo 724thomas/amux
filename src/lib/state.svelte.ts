@@ -20,7 +20,7 @@ import {
 } from "./ipc";
 import { focusChat, initChats, pruneChats } from "./chat/chat.svelte";
 import { initPopout } from "./chat/popout.svelte";
-import { subs } from "./chat/subagentColumn.svelte";
+import { subs } from "./chat/subagentColumn.svelte.js";
 import { running } from "./chat/subagents";
 
 export const app = $state<{ snapshot: Snapshot | null }>({ snapshot: null });

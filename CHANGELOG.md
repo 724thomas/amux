@@ -3,6 +3,58 @@
 README 의 요약보다 자세한 기록입니다. 버전마다 무엇이 왜 바뀌었는지 적습니다.
 
 ## 미출시 (main)
+- **🪟 채팅 화면·서브에이전트 칸·파일 창을 윈도우에서도 쓸 수 있게 했다.** 이번 업데이트의 새
+  기능들은 리눅스 기준으로 만들어져, 윈도우 설치본에서는 거의 다 멈춰 있었다.
+  - **홈 폴더.** `~/.claude` 를 `$HOME` 으로만 찾았는데, 바로가기로 켠 앱에는 `$HOME` 이 없다(Git
+    Bash 만 만들어 준다). 그래서 서브에이전트 칸, 터미널 ↔ 채팅 전환, 지난 대화 불러오기가 모두
+    "no home directory" 로 멈췄다. Claude Code 가 쓰는 규칙(Node 의 `os.homedir()`, 윈도우는
+    `%USERPROFILE%`)을 `amux_protocol::home_dir()`/`claude_dir()` 하나로 모아 전부 거기서 읽는다.
+  - **검은 콘솔 창.** amux-app 은 GUI 프로그램이라, 콘솔 프로그램(claude, git)을 띄울 때마다 새
+    콘솔 창이 떴다. 파일 패널은 git 을 수시로 부르므로 창이 계속 깜빡였을 것이다. 모든 자식
+    프로세스를 `CREATE_NO_WINDOW` 로 띄운다(`chat::no_window`).
+  - **어느 pane 에서 어떤 Claude 가 도는가.** 리눅스는 `/proc/<pid>/stat` 의 부모와 시작 시각으로
+    맞췄다. 윈도우의 Claude Code 는 `procStart` 에 프로세스 생성 시각(FILETIME)을 적는다는 것을
+    확인하고, 같은 값을 `win_proc::start_time` 으로 읽고 부모 관계는 기존 Toolhelp 트리로 본다.
+    끝난 프로세스는 핸들이 남아 있어도 "살아 있음"으로 읽지 않는다.
+  - **터미널의 Claude 끝내기**(터미널 → 채팅). 윈도우 콘솔엔 SIGTERM 이 없어 아예 "지원하지
+    않음" 이었다. pane 에 Ctrl+C 를 두 번(쓰다 만 입력이 있으면 한 번 더) 쳐서 Claude 가 스스로
+    끝나게 하고 — 그래야 Claude 가 켜 둔 터미널 모드가 정리된다 — 안 되면 프로세스 트리째
+    끝낸다. 채팅을 멈출 때도 `taskkill` 대신 트리를 직접 끝낸다.
+  - **채팅 → 터미널.** "셸이 프롬프트에 있나"를 `shell_pid()`(윈도우에선 늘 `None`)로 봐서
+    `claude --resume` 을 한 번도 쳐 주지 못했다. 윈도우는 셸 아래에 도는 게 없는지로 본다.
+  - **경로.** Claude 는 `C:\work\a.ts`, git 은 `C:/work`, `canonicalize` 는 `\\?\C:\work` 라 파일
+    창이 자기 폴더의 파일을 하나도 알아보지 못했다. 들어오는 곳에서 한 번 `C:/work/a.ts` 로
+    맞춘다(`src/lib/chat/paths.ts`, `workdir.rs` 의 `plain`/`page_path`).
+  - **대소문자.** `SubagentColumn.svelte`(화면)와 `subagentColumn.svelte.ts`(상태),
+    `TermFiles.svelte` 와 `termFiles.svelte.ts` 가 윈도우에서는 같은 이름이라 `./subagentColumn.svelte`
+    가 화면 파일로 풀렸다. 상태 모듈은 `.svelte.js` 를 붙여 가져온다(Svelte 문서의 표기).
+  - **지난 대화 검색**이 Claude 가 쓰고 있는 대화를 놓쳤다. NTFS 는 폴더 목록의 크기·시각을
+    늦게 갱신해 "안 바뀜"으로 보였다. 윈도우에서는 파일에 직접 묻는다.
+  - 검증: 윈도우에서 `cargo test --workspace` 전부 통과(새 실기 테스트 3개: 프로세스 트리 끝내기,
+    셸 아래 Claude 찾기, Ctrl+C 후 강제 종료), 실제 `claude.exe` 로 채팅 시작 핸드셰이크,
+    `$HOME` 없이 이 amux pane 에서 도는 실제 Claude 세션을 찾음. 남은 제약은
+    [`windows_install.md`](windows_install.md) §9-6.
+- **🪟 윈도우 기능 채우기** — 윈도우는 빌드·실행은 되지만 리눅스/macOS 전용으로 남아
+  있던 기능들이 있었다. 셋을 채웠다.
+  - **사이드바의 cwd·git 브랜치·리슨 포트.** 유닉스는 PTY에 "이 pane의 포그라운드가
+    누구냐"를 물으면 되지만(`tcgetpgrp`) ConPTY엔 프로세스 그룹이 없어, `shell_pid()`가
+    `None`이었고 그걸로 cwd를 조회하던 호출부 탓에 전부 빈 값이었다. 엔진이 pane에 대해
+    묻는 세 가지(뭔가 돌고 있나·어느 폴더인가·어떤 포트를 쥐었나)를 모두 "셸의 자손"으로
+    환원해 ToolHelp 스냅샷 하나로 답하는 `win_proc`을 두고, cwd는 `sysinfo`(PEB), 포트는
+    `GetExtendedTcpTable`로 채웠다. PowerShell의 `Set-Location`은 provider 위치만 옮기고
+    프로세스 작업 폴더는 그대로 두므로, 돌고 있는 명령에게 묻고 끝난 뒤에도 그 답을 유지한다
+    ([`windows_install.md`](windows_install.md) §9-1).
+  - **폰 사이드카(amux-phone).** 켜는 스크립트가 bash뿐이라 윈도우에는 켤 길이 아예
+    없었다. `scripts/phone.ps1`(주소 탐지·사설망 확인·윈도우 방화벽 점검)을 추가하고,
+    설정·CA 경로가 윈도우에서 `.`으로 떨어지던 것을 `%APPDATA%`로 고쳤다. 발급자의 보증
+    범위도 10.0.0.0/8에서 사설 대역 전체로 넓혔다 — 집·소규모 사무실 공유기(192.168.x)에서는
+    시작조차 막혀 있었다. 세 대역 모두 인터넷에 라우팅되지 않고 도메인 배제도 그대로다.
+  - **`scripts/capture-session.py`** — 유닉스 소켓 전용이던 것을 named pipe로도 붙게 했고,
+    "탭도 자동 저장도 없던 옛 버전에서 배치를 건져 낸다"는 제 용도에서 `KeyError: 'tabs'`로
+    죽던 것을 고쳤다(리눅스에서 0.4.x로부터 올라올 때도 같은 문제였다).
+  - 검증: `pinned_done_survives_the_silence_heuristic_while_an_app_paints`의 `#[cfg(unix)]`
+    게이트 해제 + 윈도우 실기 테스트 10개(프로세스 트리·cwd·포트·발급자 범위·사이드바
+    end-to-end). 상세는 [`windows_install.md`](windows_install.md) §4.
 - **채팅 화면의 파일 탭은 처음부터 팝업 창으로 열린다.** 전에는 Claude 가 파일을 고치기
   시작하면 대화 옆(좁은 pane 이면 대화 위)에 파일 탭이 열리고, 팝업 창은 이미 열려 있을 때만
   그쪽으로 갔다. 이제 파일 변경이 시작되면 바로 "amux 파일 보기" 창(없으면 새로 염)의 칸으로

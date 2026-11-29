@@ -79,26 +79,28 @@ impl std::fmt::Display for PollError {
 
 /// Where the shared usage file lives: `$AMUX_USAGE_FILE` if set (a development
 /// instance or a test), otherwise `claude-usage.json` in amux's cache directory
-/// (`$XDG_CACHE_HOME/amux`, falling back to `~/.cache/amux`).
+/// (`$XDG_CACHE_HOME/amux`, falling back to `~/.cache/amux`; on Windows
+/// `%LOCALAPPDATA%\amux`).
 pub fn usage_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("AMUX_USAGE_FILE") {
         return Some(PathBuf::from(path));
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+    let base = match std::env::var_os("XDG_CACHE_HOME") {
+        Some(explicit) => PathBuf::from(explicit),
+        // Not `$HOME` on Windows, for the reason `amux_protocol::config_dir`
+        // gives: a dev build started from Git Bash would write one file and
+        // the installed app read another.
+        #[cfg(windows)]
+        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?),
+        #[cfg(not(windows))]
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
+    };
     Some(base.join("amux").join("claude-usage.json"))
 }
 
 /// Claude Code's credentials file (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
 fn credentials_path() -> Option<PathBuf> {
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| PathBuf::from(h).join(".claude"))
-    })?;
-    Some(dir.join(".credentials.json"))
+    Some(amux_protocol::claude_dir()?.join(".credentials.json"))
 }
 
 /// The subscription access token (`claudeAiOauth.accessToken`), if any. Its

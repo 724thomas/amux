@@ -13,6 +13,7 @@
     type HistoryHit,
   } from "./ipc";
   import { activePane, focusTerm, historySearch } from "./state.svelte";
+  import { normPath } from "./chat/paths";
 
   let query = $state("");
   let hits = $state<HistoryHit[]>([]);
@@ -172,7 +173,7 @@
 
   function shortPath(cwd: string | null): string {
     if (!cwd) return "";
-    let s = cwd;
+    let s = normPath(cwd).replace(/^[A-Z]:\/Users\/[^/]+/, "~");
     if (s.startsWith("/home/")) {
       const i = s.indexOf("/", 6);
       s = i > 0 ? "~" + s.slice(i) : "~";
