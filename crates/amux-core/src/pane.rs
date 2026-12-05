@@ -7,7 +7,7 @@
 //! handed to the registered output sink (the Tauri layer's IPC channel).
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use amux_protocol::{env_keys, PaneId, PaneMeta, PaneNotification, PaneStatus, TabId, WorkspaceId};
@@ -83,6 +83,18 @@ pub struct Pane {
     /// it sees "foreground is the shell" and resolves every hook-set
     /// processing/waiting status straight back to idle.
     pub chat: AtomicBool,
+    /// The sweeper saw the hook-managed app gone for one tick while a turn was
+    /// in flight. A process snapshot can fail for a tick and make a live app
+    /// look exited, so the mid-turn verdict waits for a second tick.
+    pub exit_seen: AtomicBool,
+    /// Claude ended while a turn was in flight (crash, kill, or an exit whose
+    /// SessionEnd hook never arrived) on a pane the user wasn't looking at.
+    /// Keeps the pane `waiting` until the user looks or something runs again.
+    pub ended_mid_turn: AtomicBool,
+    /// Epoch ms of the first mid-turn permission/input request that has not
+    /// been answered yet (0 = none). Unlike the `waiting` chip, merely looking
+    /// at the pane does not clear it: only Claude moving on does.
+    pub unanswered_since_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +190,9 @@ impl Pane {
             last_done_at: Mutex::new(None),
             claude_session: Mutex::new(None),
             chat: AtomicBool::new(false),
+            exit_seen: AtomicBool::new(false),
+            ended_mid_turn: AtomicBool::new(false),
+            unanswered_since_ms: AtomicU64::new(0),
         });
 
         // Reader thread: PTY → term state → tail buffer → sink.

@@ -155,6 +155,16 @@ pub struct PaneInfo {
     /// on screen and that a chat process owns the pane's agent status.
     #[serde(default)]
     pub chat: bool,
+    /// Epoch ms of the oldest mid-turn permission/input request Claude is
+    /// still blocked on. Survives the user merely looking at the pane (which
+    /// turns the `waiting` chip idle), so supervisors can tell "seen" from
+    /// "answered". `None` when nothing is pending.
+    #[serde(default)]
+    pub unanswered_since_ms: Option<u64>,
+    /// Claude ended while a turn was in flight without saying goodbye (crash,
+    /// kill, or an exit whose SessionEnd hook never arrived).
+    #[serde(default)]
+    pub ended_mid_turn: bool,
 }
 
 /// One tab: a named screen holding its own split tree. Exactly one tab per

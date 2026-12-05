@@ -3,6 +3,26 @@
 README 의 요약보다 자세한 기록입니다. 버전마다 무엇이 왜 바뀌었는지 적습니다.
 
 ## 미출시 (main)
+- **Claude 훅이 pane 상태를 망가뜨리거나 Claude 를 막지 않는다.**
+  - **자동 압축.** 자동 압축은 턴 *안에서* 세션을 새로 시작하며 `SessionStart`(`source: "compact"`)
+    를 보낸다. 그 hook 의 `amux notify --kind idle` 이 일하던 pane 을 한가함으로 바꿔 턴을 일찍
+    끝냈다. 이제 새 세션 id 만 기록하고(복구에 필요) 상태는 그대로 둔다.
+  - **작업 중 종료.** Stop 도 SessionEnd 도 없이 Claude 가 끝나면(충돌, 강제 종료) 안 보던 pane 이
+    🟢 끝남으로 읽혔다. 이제 🟡 대기로 남기고 "Claude가 작업 중 종료됨" 알림을 띄운다. 보고 있던
+    pane 은 예전처럼 정리된다. 프로세스 목록을 한 번 못 읽으면 살아 있는 앱이 끝난 것처럼 보일 수
+    있어, 턴 중에는 두 번 연속 보여야 끝난 것으로 본다.
+  - **답하지 않은 요청.** 턴 중의 권한·입력 요청이 처음 들어온 시각을 스냅샷의
+    `unanswered_since_ms` 로 남긴다(`ended_mid_turn` 과 함께). pane 을 보기만 해서는 지워지지
+    않고, Claude 가 다음으로 넘어가야 지워진다.
+  - **`amux notify` 는 hook 에서 늘 exit 0.** Claude Code 는 Stop·UserPromptSubmit hook 의 exit 2 를
+    '막기'로 읽어서, 인자가 틀리거나 버전이 어긋나면 Claude 가 끝나지 못하거나 프롬프트를 삼켰다.
+    `AMUX_PANE_ID` 없이(amux 밖 터미널의 Claude) 불리면 화면의 pane 을 건드리는 대신 아무것도
+    하지 않는다. StopFailure 는 `message` 가 없어 `error`/`error_details` 로 알림 본문을 만든다.
+  - **훅 설치 스크립트.** amux 의 hook(`amux notify` 를 부르는 것)만 바꾸고 사용자가 넣은 hook 은
+    그대로 둔다. StopFailure·SessionEnd 를 더하고 모든 hook 에 `timeout: 5` 를 붙였다. 시각이 붙은
+    백업, `--dry-run`/`--uninstall`/`--no-stop`, UTF-8 읽기·쓰기, 임시 파일에 쓴 뒤 바꿔 넣기.
+  - socket 으로 pane 에 입력을 보내면(`send`, `send-keys`) pane id 와 길이만 `amux::audit` 로그에
+    남긴다(내용은 남기지 않음). 테스트는 `AMUX_NO_DESKTOP_NOTIFY` 로 데스크톱 알림을 끈다.
 - **🪟 채팅 화면·서브에이전트 칸·파일 창을 윈도우에서도 쓸 수 있게 했다.** 이번 업데이트의 새
   기능들은 리눅스 기준으로 만들어져, 윈도우 설치본에서는 거의 다 멈춰 있었다.
   - **홈 폴더.** `~/.claude` 를 `$HOME` 으로만 찾았는데, 바로가기로 켠 앱에는 `$HOME` 이 없다(Git
