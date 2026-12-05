@@ -71,6 +71,7 @@ pane 맨 아래의 입력칸에 쓰는 동안에는 터미널에 아무 키도 �
 | Ctrl+Shift+E | 하단 입력창 ↔ 터미널 |
 | Ctrl+Shift+F | 스크롤백 검색 |
 | Shift+Enter | 줄바꿈 (Claude Code 입력창, 하단 입력창 모두) |
+| Alt+Enter | 창 전체화면 (윈도우만. 맥·리눅스는 예전처럼 터미널로 보내고, Claude Code 에선 줄바꿈) |
 | Ctrl+C / X / V | 복사(선택 시) / 잘라내기(선택 시) / 붙여넣기 |
 | Ctrl+= / − / 0 | 글자 크기 |
 
@@ -86,7 +87,7 @@ pane 맨 아래의 입력칸에 쓰는 동안에는 터미널에 아무 키도 �
 | 🟡 waiting | 입력 대기 (예: Claude 권한 질문) |
 | 🟣 DONE | 검토 중. pane 툴바 맨 왼쪽 ✓ 로 직접 고정 |
 
-앞의 넷은 amux 가 자동으로 판정합니다. Claude Code 는 훅을 깔면 정확하고(아래), 일반 명령은 출력 모양으로 짐작합니다. 메인 Claude 는 한가해도 서브에이전트가 아직 일하는 중이면 🔴 processing 으로 보입니다. DONE 은 고정된 동안 무엇도 바꾸지 못하고, ✓ 를 다시 누르면 풀립니다. 재시작해도 고정이 남습니다.
+앞의 넷은 amux 가 자동으로 판정합니다. Claude Code 는 훅을 깔면 정확하고(아래), 일반 명령은 출력 모양으로 짐작합니다. Claude 가 일하다가 끝을 알리지 않고 꺼지면(충돌, 강제 종료) 안 보던 pane 은 🟢 대신 🟡 로 남고 알림이 뜹니다. 메인 Claude 는 한가해도 서브에이전트가 아직 일하는 중이면 🔴 processing 으로 보입니다. DONE 은 고정된 동안 무엇도 바꾸지 못하고, ✓ 를 다시 누르면 풀립니다. 재시작해도 고정이 남습니다.
 
 <img src="media/sidebar.png" alt="사이드바의 탭마다 붙은 상태 칩" width="300">
 
@@ -102,11 +103,11 @@ pane 맨 아래의 입력칸에 쓰는 동안에는 터미널에 아무 키도 �
 python3 scripts/install-claude-hooks.py
 ```
 
-`~/.claude/settings.json` 에 훅을 합쳐 넣습니다(백업을 먼저 만듭니다). 상태 칩, 알림, 세션 복구의 대화 이어가기가 이 훅으로 정확해집니다. 이미 돌던 Claude 세션은 다시 시작해야 적용됩니다. 매핑은 [claude-hooks.md](claude-hooks.md).
+`~/.claude/settings.json` 에 amux 훅만 합쳐 넣고, 직접 넣은 다른 훅은 그대로 둡니다(시각이 붙은 백업을 먼저 만듭니다. `--dry-run` 은 미리 보기, `--uninstall` 은 amux 훅만 제거). 상태 칩, 알림, 세션 복구의 대화 이어가기가 이 훅으로 정확해집니다. 이미 돌던 Claude 세션은 다시 시작해야 적용됩니다. 매핑은 [claude-hooks.md](claude-hooks.md).
 
 ## CLI
 
-pane 안에서는 인자 없이 자기 pane 을 가리킵니다(`AMUX_PANE_ID` 상속).
+pane 안에서는 인자 없이 자기 pane 을 가리킵니다(`AMUX_PANE_ID` 상속). `amux notify` 는 pane 안에서만 동작하고, 밖에서 부르면 아무것도 하지 않습니다(amux 밖 터미널의 Claude 훅이 화면의 pane 을 건드리지 않게).
 
 ```bash
 amux ls                          # 워크스페이스 > 탭 > pane 목록
