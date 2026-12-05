@@ -20,7 +20,9 @@ fn only_real_transcripts_with_plain_ids_are_offered() {
     let home = std::env::temp_dir().join(format!("amux-claude-home-{}", std::process::id()));
     let project = home.join(".claude").join("projects").join("-home-me-work");
     std::fs::create_dir_all(&project).unwrap();
-    std::env::set_var("HOME", &home);
+    // `CLAUDE_CONFIG_DIR` rather than `HOME`: the lookup reads `%USERPROFILE%`
+    // on Windows, and the override is honoured on every platform.
+    std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
 
     let present = "aaa130ca-cf95-441c-9812-a6587b6dfced";
     std::fs::write(project.join(format!("{present}.jsonl")), b"{}\n").unwrap();
@@ -51,7 +53,7 @@ fn only_real_transcripts_with_plain_ids_are_offered() {
         );
     }
 
-    std::env::remove_var("HOME");
+    std::env::remove_var("CLAUDE_CONFIG_DIR");
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -26,6 +26,7 @@ import {
 } from "./state.svelte";
 import { adjustFontSize, resetFontSize } from "./settings.svelte";
 import { toggleChat } from "./chat/chat.svelte";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 /**
  * macOS에서는 복사·붙여넣기가 Ctrl이 아니라 Cmd(metaKey) 조합이다. 앱 단축키는
@@ -33,6 +34,18 @@ import { toggleChat } from "./chat/chat.svelte";
  * 플랫폼 관례를 따른다(Terminal.svelte).
  */
 export const IS_MAC = /mac/i.test(navigator.platform || navigator.userAgent);
+
+/**
+ * 윈도우. Alt+Enter 전체화면은 윈도우 터미널의 관례라 여기서만 쓴다. 맥·리눅스에서는
+ * Option/Alt+Enter 가 터미널로 가서 Meta+Enter 가 되고, Claude Code 는 그것을
+ * 줄바꿈으로 쓴다(맥의 기본 줄바꿈 키).
+ */
+export const IS_WINDOWS = /^win/i.test(navigator.platform || "");
+
+async function toggleFullscreen() {
+  const win = getCurrentWindow();
+  await win.setFullscreen(!(await win.isFullscreen()));
+}
 
 interface Rect {
   x: number;
@@ -210,6 +223,20 @@ function dispatch(e: KeyboardEvent): boolean {
   }
 
   if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+    // Alt+Enter → toggle window fullscreen, on Windows only (see IS_WINDOWS):
+    // elsewhere it falls through to xterm as Meta+Enter, a new line in Claude
+    // Code. Guard the double dispatch (the window listener + xterm's key
+    // handler both see this keydown) so the toggle fires exactly once — two
+    // flips would cancel out.
+    if (IS_WINDOWS && e.key === "Enter") {
+      const ev = e as KeyboardEvent & { __amuxFs?: boolean };
+      if (!ev.__amuxFs) {
+        ev.__amuxFs = true;
+        void toggleFullscreen();
+      }
+      return true;
+    }
+
     // Alt+1..9 → jump to the Nth tab of the workspace on screen.
     if (/^Digit[1-9]$/.test(e.code)) {
       focusTabByIndex(Number(e.code.slice(5)) - 1);

@@ -24,8 +24,7 @@ use serde::{Deserialize, Serialize};
 
 /// Where Claude Code keeps its transcripts (`~/.claude/projects`).
 pub fn projects_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".claude").join("projects"))
+    Some(amux_protocol::claude_dir()?.join("projects"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -215,7 +214,16 @@ impl HistoryIndex {
                 if path.extension().is_none_or(|e| e != "jsonl") {
                     continue;
                 }
-                let Ok(meta) = file.metadata() else { continue };
+                // Windows answers `DirEntry::metadata` from the directory
+                // listing, whose size and time NTFS brings up to date lazily:
+                // a transcript Claude is still appending to reads as unchanged
+                // and its new turns never reach the index. Asking the file
+                // itself is exact (one open per file; Unix's stat already is).
+                #[cfg(windows)]
+                let meta = fs::metadata(&path);
+                #[cfg(not(windows))]
+                let meta = file.metadata();
+                let Ok(meta) = meta else { continue };
                 if !meta.is_file() {
                     continue;
                 }

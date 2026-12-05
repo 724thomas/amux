@@ -6,7 +6,7 @@
   import TermFiles from "./chat/TermFiles.svelte";
   import SubagentColumn from "./chat/SubagentColumn.svelte";
   import { adoptChat, chatOf, chatOpen, openChat, paneNotes, toggleChat } from "./chat/chat.svelte";
-  import { setTermFiles, termFiles } from "./chat/termFiles.svelte";
+  import { setTermFiles, termFiles } from "./chat/termFiles.svelte.js";
   import { dockBack, popout } from "./chat/popout.svelte";
   import {
     closePane,

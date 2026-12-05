@@ -12,6 +12,11 @@ use notify_rust::Notification;
 use notify_rust::Urgency;
 
 pub fn send_desktop(kind: NotifyKind, title: &str, body: &str) {
+    // Tests drive real notifications through the engine; they set this so the
+    // developer's desktop is not spammed with toasts during `cargo test`.
+    if std::env::var_os("AMUX_NO_DESKTOP_NOTIFY").is_some() {
+        return;
+    }
     let mut notification = Notification::new();
     notification.appname("amux").summary(title).body(body);
     // Urgency maps to XDG notification levels (Linux/BSD). macOS has no

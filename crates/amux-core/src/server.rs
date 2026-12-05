@@ -290,7 +290,12 @@ fn dispatch(
 
         "pane.send_text" => {
             let p: SendTextParams = parse(params)?;
-            engine.write_pane(resolve_pane(engine, &p.pane)?, p.text.as_bytes())?;
+            let pane = resolve_pane(engine, &p.pane)?;
+            // Audit trail for typing into a pane over the socket (any agent can
+            // do it: the socket is unauthenticated by design). Ids and sizes
+            // only, never the text. A real boundary needs OS-level separation.
+            tracing::info!(target: "amux::audit", pane = %pane, bytes = p.text.len(), "socket send_text");
+            engine.write_pane(pane, p.text.as_bytes())?;
             Ok(Value::Null)
         }
 
@@ -303,6 +308,7 @@ fn dispatch(
                     .ok_or_else(|| RpcDispatchError::Other(format!("unknown key: {key}")))?;
                 bytes.extend(mapped);
             }
+            tracing::info!(target: "amux::audit", pane = %pane, keys = p.keys.len(), "socket send_keys");
             engine.write_pane(pane, &bytes)?;
             Ok(Value::Null)
         }

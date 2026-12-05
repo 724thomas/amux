@@ -185,10 +185,10 @@ pub fn claude_transcript_exists(session_id: &str) -> bool {
     {
         return false;
     }
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+    let Some(claude) = amux_protocol::claude_dir() else {
         return false;
     };
-    let projects = PathBuf::from(home).join(".claude").join("projects");
+    let projects = claude.join("projects");
     let Ok(entries) = std::fs::read_dir(projects) else { return false };
     entries
         .filter_map(Result::ok)
@@ -296,15 +296,7 @@ pub fn session_path() -> PathBuf {
     if let Some(explicit) = std::env::var_os(ENV_SESSION_FILE) {
         return PathBuf::from(explicit);
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .or_else(|| {
-            // Windows has no $HOME; %APPDATA% is the equivalent per-user spot.
-            std::env::var_os("APPDATA").map(PathBuf::from)
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("amux").join("session.json")
+    amux_protocol::config_dir().join("amux").join("session.json")
 }
 
 /// Read the previous session, or `None` when there is nothing to restore.

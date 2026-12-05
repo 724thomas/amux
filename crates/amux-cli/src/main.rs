@@ -193,7 +193,30 @@ fn pane_or_env(pane: Option<String>) -> anyhow::Result<String> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // `notify` is what Claude Code hooks run, and Claude Code reads exit code
+        // 2 from a Stop or UserPromptSubmit hook as "block": a typo or a version
+        // skew between the hook command and this binary would keep Claude from
+        // finishing, or swallow the user's prompt. Bad `notify` arguments are
+        // therefore ignored, like every other `notify` failure.
+        Err(e)
+            if std::env::args().skip(1).any(|a| a == "notify")
+                && !matches!(
+                    e.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) =>
+        {
+            return Ok(())
+        }
+        Err(e) => e.exit(),
+    };
+    // A `notify` from outside any amux pane (a Claude session in another
+    // terminal that shares the global hooks) has no pane of its own. The server
+    // would fall back to the pane on screen and flip *its* status, so do nothing.
+    if matches!(cli.command, Command::Notify { .. }) && std::env::var_os("AMUX_PANE_ID").is_none() {
+        return Ok(());
+    }
     let socket = cli.socket.unwrap_or_else(amux_protocol::default_socket_name);
 
     // `amux notify` is a fire-and-forget agent hook: outside an amux pane (or
@@ -346,7 +369,24 @@ fn main() -> anyhow::Result<()> {
                         json!({ "pane": pane, "session": session }),
                     );
                 }
-                let message = payload["message"].as_str().map(String::from);
+                // A SessionStart caused by compaction fires *inside* a turn:
+                // the conversation id is new (recorded above, so restore still
+                // works) but Claude is still busy. Passing the idle report on
+                // would flip a working pane to idle and end its turn early, so
+                // stop here.
+                if payload["hook_event_name"].as_str() == Some("SessionStart")
+                    && payload["source"].as_str() == Some("compact")
+                {
+                    return Ok(());
+                }
+                // Most events carry a human-readable `message`; StopFailure
+                // carries `error` (the kind) and `error_details` instead.
+                let message = payload["message"].as_str().map(String::from).or_else(|| {
+                    let kind = payload["error"].as_str()?;
+                    let details = payload["error_details"].as_str().unwrap_or("");
+                    let text = if details.is_empty() { kind.to_string() } else { format!("{kind}: {details}") };
+                    Some(text.chars().take(200).collect())
+                });
                 let event = payload["hook_event_name"].as_str().map(String::from);
                 (title.or(event).or(Some("Claude Code".into())), body.or(message))
             } else {

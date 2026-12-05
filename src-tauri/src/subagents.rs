@@ -40,14 +40,10 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Claude Code's state directory: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+/// Claude Code's state directory: `$CLAUDE_CONFIG_DIR`, else `~/.claude`
+/// (`%USERPROFILE%\.claude` on Windows — see `amux_protocol::claude_dir`).
 pub fn claude_home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude"))
+    amux_protocol::claude_dir()
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -109,20 +105,38 @@ fn proc_stat(pid: u32) -> Option<(u32, String)> {
     Some((f.get(1)?.parse().ok()?, f.get(19)?.to_string()))
 }
 
-/// Process trees are read from /proc; elsewhere terminal panes go unlinked
-/// (a chat knows its session from Claude's own output).
-#[cfg(not(target_os = "linux"))]
+/// Process trees are read from /proc on Linux and from a Toolhelp snapshot on
+/// Windows (see `proc_start`, `is_descendant`); elsewhere terminal panes go
+/// unlinked (a chat knows its session from Claude's own output).
+#[cfg(not(any(target_os = "linux", windows)))]
 fn proc_stat(_pid: u32) -> Option<(u32, String)> {
     None
 }
 
 /// When a live process started (field 22 of /proc/<pid>/stat), to tell it
 /// apart from a later process given the same pid.
+///
+/// On Windows Claude Code records the process's creation FILETIME as
+/// `procStart` (a decimal string), which `win_proc::start_time` reads back.
 pub(crate) fn proc_start(pid: u32) -> Option<String> {
-    proc_stat(pid).map(|(_, start)| start)
+    #[cfg(windows)]
+    {
+        amux_core::win_proc::start_time(pid).map(|t| t.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        proc_stat(pid).map(|(_, start)| start)
+    }
 }
 
 /// `pid` is `ancestor` itself or runs somewhere under it.
+#[cfg(windows)]
+fn is_descendant(pid: u32, ancestor: u32) -> bool {
+    amux_core::win_proc::is_descendant(pid, ancestor)
+}
+
+/// `pid` is `ancestor` itself or runs somewhere under it.
+#[cfg(not(windows))]
 fn is_descendant(pid: u32, ancestor: u32) -> bool {
     let mut cur = pid;
     for _ in 0..64 {
@@ -150,7 +164,7 @@ fn registry(home: &Path) -> Vec<Registered> {
         // Only `<pid>.json`; the `*.key` files beside them are never opened.
         let Some(stem) = name.strip_suffix(".json") else { continue };
         let Ok(pid) = stem.parse::<u32>() else { continue };
-        let Some((_, start)) = proc_stat(pid) else { continue };
+        let Some(start) = proc_start(pid) else { continue };
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
         let Some(session) = v["sessionId"].as_str().filter(|s| valid_session(s)) else {
@@ -811,6 +825,49 @@ mod tests {
         assert!(is_descendant(child, sh) && !is_descendant(sh, child));
 
         let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The same on Windows: the shell is `cmd`, the Claude the `ping` it runs,
+    /// and `procStart` is the creation FILETIME Claude Code writes there.
+    #[cfg(windows)]
+    #[test]
+    fn links_a_process_registered_under_a_shell_on_windows() {
+        let mut shell = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let sh = shell.id();
+        let mut child = None;
+        for _ in 0..100 {
+            let kids = amux_core::win_proc::tree().descendants(sh);
+            if let Some(&pid) = kids.iter().find(|&&p| p != sh) {
+                child = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let child = child.expect("cmd started ping");
+        let start = proc_start(child).unwrap();
+        let home = temp_dir("links-win");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let reg = |pid: u32, start: &str, sid: &str| {
+            fs::write(
+                home.join("sessions").join(format!("{pid}.json")),
+                format!(r#"{{"pid":{pid},"sessionId":"{sid}","procStart":"{start}","status":"busy","startedAt":5}}"#),
+            )
+            .unwrap();
+        };
+        reg(child, &start, "ee9ffb79-0000-0000-0000-000000000001");
+        reg(std::process::id(), "1", "ee9ffb79-0000-0000-0000-000000000002");
+
+        let links = links_of(&home, &[("pane-a".into(), sh), ("pane-b".into(), 1_999_999)]);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links["pane-a"].pid, child);
+        assert!(is_descendant(child, sh) && !is_descendant(sh, child));
+
+        amux_core::win_proc::terminate_tree(sh);
         let _ = shell.wait();
         let _ = fs::remove_dir_all(&home);
     }
