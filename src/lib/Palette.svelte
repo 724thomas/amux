@@ -30,6 +30,7 @@
   import { settings, setTheme, toggleShowComposer } from "./settings.svelte";
   import { chatOpen, toggleChat } from "./chat/chat.svelte";
   import { THEMES } from "./themes";
+  import { normPath } from "./chat/paths";
 
   type Kind = "action" | "workspace" | "tab" | "pane" | "theme";
   interface Item {
@@ -60,7 +61,7 @@
 
   function shortCwd(cwd: string | null): string {
     if (!cwd) return "";
-    let s = cwd;
+    let s = normPath(cwd).replace(/^[A-Z]:\/Users\/[^/]+/, "~");
     if (s.startsWith("/home/")) {
       const i = s.indexOf("/", 6);
       s = i > 0 ? "~" + s.slice(i) : "~";

@@ -28,17 +28,17 @@ import { adjustFontSize, resetFontSize } from "./settings.svelte";
 import { toggleChat } from "./chat/chat.svelte";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-async function toggleFullscreen() {
-  const win = getCurrentWindow();
-  await win.setFullscreen(!(await win.isFullscreen()));
-}
-
 /**
  * macOS에서는 복사·붙여넣기가 Ctrl이 아니라 Cmd(metaKey) 조합이다. 앱 단축키는
  * 리눅스와 같은 Ctrl 조합을 그대로 쓰되, 손에 깊이 박힌 클립보드 키만
  * 플랫폼 관례를 따른다(Terminal.svelte).
  */
 export const IS_MAC = /mac/i.test(navigator.platform || navigator.userAgent);
+
+async function toggleFullscreen() {
+  const win = getCurrentWindow();
+  await win.setFullscreen(!(await win.isFullscreen()));
+}
 
 interface Rect {
   x: number;
@@ -216,10 +216,12 @@ function dispatch(e: KeyboardEvent): boolean {
   }
 
   if (e.altKey && !e.ctrlKey && !e.shiftKey) {
-    // Alt+Enter → toggle window fullscreen. Taken from the terminal too: a
-    // newline for Claude Code is Shift+Enter there (Terminal.svelte), and
-    // handleKey's stamp keeps the two listeners from flipping it twice.
-    if (e.key === "Enter") {
+    // Alt+Enter → toggle window fullscreen, on Windows and Linux. Taken from
+    // the terminal too: a newline for Claude Code is Shift+Enter there
+    // (Terminal.svelte), and handleKey's stamp keeps the two listeners from
+    // flipping it twice. Not on a Mac, where Option+Enter is the usual way to
+    // a new line in Claude Code (it reaches the terminal as Meta+Enter).
+    if (!IS_MAC && e.key === "Enter") {
       void toggleFullscreen();
       return true;
     }

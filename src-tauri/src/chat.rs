@@ -166,8 +166,16 @@ pub(crate) fn find_claude() -> Option<PathBuf> {
             }
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let under_home = [".local/bin/claude", ".claude/local/claude", ".bun/bin/claude"];
+    let home = amux_protocol::home_dir();
+    // The native installer puts `claude.exe` in `%USERPROFILE%\.local\bin` on
+    // Windows too. An npm install leaves only a `claude.cmd` shim, which this
+    // does not run: a batch file cannot take the multi-line system prompt as
+    // an argument (Rust refuses to pass a newline through cmd.exe).
+    let under_home: &[&str] = if cfg!(windows) {
+        &[".local/bin/claude.exe", ".claude/local/claude.exe", ".bun/bin/claude.exe"]
+    } else {
+        &[".local/bin/claude", ".claude/local/claude", ".bun/bin/claude"]
+    };
     for rel in under_home {
         if let Some(candidate) = home.as_ref().map(|h| h.join(rel)) {
             if candidate.is_file() {
@@ -179,6 +187,22 @@ pub(crate) fn find_claude() -> Option<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())
+}
+
+/// Keep a console program the app starts from popping up a console window of
+/// its own. amux-app is a GUI-subsystem process with no console to share, so
+/// on Windows every console child (claude, git, taskkill) would otherwise get
+/// a fresh black window. The child still gets a console — just an invisible
+/// one, which its own children (Claude's Bash tool, MCP servers) inherit
+/// instead of opening windows themselves.
+pub(crate) fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 /// Opt-in wire log for debugging: with `$AMUX_CHAT_LOG_DIR` set, every line
@@ -241,11 +265,12 @@ fn signal(pid: u32, hard: bool) {
     let _ = Command::new("kill").arg(sig).arg(pid.to_string()).status();
 }
 
+/// Windows has no SIGTERM for a console program, so a stop ends the chat's
+/// process tree outright (Claude and the tools it is running). Its transcript
+/// is on disk already, so the conversation can still be resumed.
 #[cfg(windows)]
 fn signal(pid: u32, _hard: bool) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .status();
+    amux_core::win_proc::terminate_tree(pid);
 }
 
 impl Chats {
@@ -331,7 +356,7 @@ pub(crate) fn chat_cwd(engine: &Engine, pane: PaneId) -> Result<Option<PathBuf>,
     Ok(cwd
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from)))
+        .or_else(amux_protocol::home_dir))
 }
 
 /// Start (or restart) a structured Claude chat in `pane`. Returns the
@@ -361,6 +386,7 @@ pub fn chat_start(
     let cwd = chat_cwd(engine, pane)?;
 
     let mut cmd = Command::new(&claude);
+    no_window(&mut cmd);
     cmd.args(chat_args(
         model.as_deref(),
         permission_mode.as_deref(),
@@ -574,8 +600,15 @@ fn hand_back(engine: &Engine, chats: &Chats, pane: PaneId, session: &str) -> Res
         return Ok(false);
     }
     let p = engine.pane(pane).map_err(err)?;
+    // Only type at an idle prompt. Unix asks for the foreground process group;
+    // Windows has none (`shell_pid` is always `None` there), so it asks whether
+    // anything runs under the shell.
     let shell = p.child_pid();
-    if shell.is_none() || p.shell_pid() != shell {
+    #[cfg(unix)]
+    let at_prompt = shell.is_some() && p.shell_pid() == shell;
+    #[cfg(not(unix))]
+    let at_prompt = shell.is_some() && !p.app_running();
+    if !at_prompt {
         return Ok(false);
     }
     let line = format!("{}\r", amux_core::session::ResumePrefs::default().resume_command(session));

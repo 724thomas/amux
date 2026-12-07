@@ -125,6 +125,15 @@ impl Workspaces {
 
 const HISTORY_CAP: usize = 200;
 
+/// Milliseconds since the Unix epoch, never 0 (0 means "unset" in atomics).
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .max(1)
+}
+
 /// How long a restore waits for a shell to print its prompt before typing the
 /// `claude --resume` line at it anyway. Generous: the shells of a big restore
 /// all start at once and compete for the machine.
@@ -598,6 +607,17 @@ impl Engine {
                     self.notify_state_changed();
                     return;
                 }
+                // A request Claude is blocked on, in a hook-driven turn: note
+                // when it started. Kept until Claude moves on (progress/done/
+                // idle), not when the user merely glances at the pane.
+                if pane.hook_managed.load(Ordering::SeqCst) {
+                    let _ = pane.unanswered_since_ms.compare_exchange(
+                        0,
+                        epoch_ms(),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
                 *pane.waiting_since.lock() = Some(std::time::Instant::now());
                 self.set_pane_status(&pane, PaneStatus::Waiting);
             }
@@ -610,6 +630,8 @@ impl Engine {
                 }
                 pane.hook_managed.store(true, Ordering::SeqCst);
                 pane.turn_active.store(true, Ordering::SeqCst);
+                pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+                pane.ended_mid_turn.store(false, Ordering::SeqCst);
                 *pane.last_done_at.lock() = None;
                 *pane.waiting_since.lock() = None;
                 self.set_pane_status(&pane, PaneStatus::Processing);
@@ -619,6 +641,8 @@ impl Engine {
             NotifyKind::Done => {
                 pane.hook_managed.store(true, Ordering::SeqCst);
                 pane.turn_active.store(false, Ordering::SeqCst);
+                pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+                pane.ended_mid_turn.store(false, Ordering::SeqCst);
                 *pane.last_done_at.lock() = Some(std::time::Instant::now());
                 *pane.waiting_since.lock() = None;
                 let resolved = if visible { PaneStatus::Idle } else { PaneStatus::Processed };
@@ -629,6 +653,8 @@ impl Engine {
                 // hook-managed — no work in flight, heuristic stands down.
                 pane.hook_managed.store(true, Ordering::SeqCst);
                 pane.turn_active.store(false, Ordering::SeqCst);
+                pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+                pane.ended_mid_turn.store(false, Ordering::SeqCst);
                 *pane.last_done_at.lock() = None;
                 *pane.waiting_since.lock() = None;
                 self.set_pane_status(&pane, PaneStatus::Idle);
@@ -642,7 +668,20 @@ impl Engine {
             self.notify_state_changed();
             return;
         }
+        self.announce(&pane, id, kind, title, body);
+    }
 
+    /// The noisy half of a notification: badge, desktop notification, ring and
+    /// a history entry. Callers decide visibility first, and must not hold
+    /// `pane.status` (the history needs the tab name).
+    fn announce(
+        &self,
+        pane: &Arc<Pane>,
+        id: PaneId,
+        kind: NotifyKind,
+        title: Option<String>,
+        body: Option<String>,
+    ) {
         let title = title.unwrap_or_else(|| crate::notify::default_title(kind).to_string());
         *pane.notification.lock() = Some(PaneNotification {
             kind,
@@ -653,14 +692,11 @@ impl Engine {
         let _ = self.events.send(EngineEvent::PaneRing(id));
         let entry = NotificationEntry {
             pane: id,
-            tab_name: self.tab_name_of(&pane),
+            tab_name: self.tab_name_of(pane),
             kind,
             title: Some(title),
             body,
-            at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
+            at_ms: epoch_ms(),
         };
         let mut history = self.history.lock();
         // At most one entry per pane in the panel: a new notification for a
@@ -705,6 +741,8 @@ impl Engine {
         // A pinned pane is settled: drop the in-flight waiting signal so an
         // old one can't resolve into `waiting` the moment the pin lifts.
         *pane.waiting_since.lock() = None;
+        pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+        pane.ended_mid_turn.store(false, Ordering::SeqCst);
         self.notify_state_changed();
         Ok(())
     }
@@ -880,6 +918,8 @@ impl Engine {
         if !on {
             pane.hook_managed.store(false, Ordering::SeqCst);
             pane.turn_active.store(false, Ordering::SeqCst);
+            pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+            pane.ended_mid_turn.store(false, Ordering::SeqCst);
             *pane.waiting_since.lock() = None;
             let mut status = pane.status.lock();
             if !status.is_pinned() {
@@ -944,6 +984,8 @@ impl Engine {
                     exited: p.has_exited(),
                     claude_session: p.claude_session.lock().clone(),
                     chat: p.chat.load(Ordering::SeqCst),
+                    unanswered_since_ms: Some(p.unanswered_since_ms.load(Ordering::SeqCst)).filter(|&m| m != 0),
+                    ended_mid_turn: p.ended_mid_turn.load(Ordering::SeqCst),
                 })
                 .collect(),
             active_workspace: ws.active,
@@ -1310,10 +1352,7 @@ impl Engine {
         let burst_len = activity.last_output.duration_since(activity.burst_start);
         // A chat pane's agent runs outside its shell (see `Pane::chat`), so
         // the idle shell in the foreground must not read as "app exited".
-        let app_running = pane.chat.load(Ordering::SeqCst) || {
-            let fg = pane.shell_pid();
-            fg.is_some() && fg != pane.child_pid()
-        };
+        let app_running = pane.chat.load(Ordering::SeqCst) || pane.app_running();
 
         let hook_managed = pane.hook_managed.load(Ordering::SeqCst);
         let mut status = pane.status.lock();
@@ -1344,15 +1383,56 @@ impl Engine {
         // misread them. Once the app exits, resolve whatever was in flight
         // and hand control back to the heuristic.
         if hook_managed {
-            let new = if app_running {
-                old
+            if app_running {
+                pane.exit_seen.store(false, Ordering::SeqCst);
+                return false;
+            }
+            // A failed process snapshot can make a live app look gone for one
+            // tick; a turn in flight is only judged ended on the second tick.
+            if pane.turn_active.load(Ordering::SeqCst) && !pane.exit_seen.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            pane.exit_seen.store(false, Ordering::SeqCst);
+            pane.hook_managed.store(false, Ordering::SeqCst);
+            pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+            *pane.waiting_since.lock() = None;
+            // Claude left without ending its turn (no Stop, no SessionEnd): a
+            // crash or kill. On a pane nobody is looking at, that must not
+            // read as "finished" — hold it as waiting until someone looks.
+            // A visible pane resolves as before: the user is right there.
+            let mid_turn = pane.turn_active.swap(false, Ordering::SeqCst)
+                && matches!(old, PaneStatus::Processing | PaneStatus::Waiting);
+            let alert = mid_turn && !self.pane_visible_and_focused(pane.id);
+            let new = if alert {
+                pane.ended_mid_turn.store(true, Ordering::SeqCst);
+                PaneStatus::Waiting
             } else {
-                pane.hook_managed.store(false, Ordering::SeqCst);
-                *pane.waiting_since.lock() = None;
                 finished(old)
             };
             *status = new;
+            drop(status);
+            if alert {
+                // Announced after the status lock is released: `announce` and
+                // `notify_pane` take it again (parking_lot is not re-entrant).
+                self.announce(
+                    pane,
+                    pane.id,
+                    NotifyKind::Attention,
+                    Some("Claude가 작업 중 종료됨".into()),
+                    Some("작업을 끝내지 않고 Claude 가 종료됐습니다. 확인이 필요합니다".into()),
+                );
+            }
             return old != new;
+        }
+
+        // An unexplained mid-turn exit stays `waiting` until the user looks
+        // (mark_pane_seen) or something runs in the pane again.
+        if pane.ended_mid_turn.load(Ordering::SeqCst) {
+            if app_running {
+                pane.ended_mid_turn.store(false, Ordering::SeqCst);
+            } else {
+                return false;
+            }
         }
 
         // Heuristic path: a waiting signal is consumed once work output
@@ -1409,6 +1489,9 @@ impl Engine {
             }
         }
         *pane.waiting_since.lock() = None;
+        // Seeing the "ended mid-turn" alert acknowledges it. A pending request
+        // (`unanswered_since_ms`) is NOT cleared: looking is not answering.
+        pane.ended_mid_turn.store(false, Ordering::SeqCst);
         self.history.lock().retain(|e| e.pane != id);
     }
 
@@ -1466,6 +1549,19 @@ fn answer_resume_dialogs(engine: &Weak<Engine>, panes: Vec<PaneId>, mode: Resume
 mod tests {
     use super::*;
 
+    /// A command that holds the pane's foreground for several seconds, typed
+    /// the way the pane's own shell expects it.
+    ///
+    /// Windows needs a real executable: PowerShell's `Start-Sleep` is an
+    /// in-process cmdlet and spawns no child, so nothing would show up in the
+    /// pane's process tree. `ping` against loopback ships with Windows and
+    /// takes about a second per echo. The line also ends in CR, not LF —
+    /// PSReadLine does not treat a bare LF as submit.
+    #[cfg(unix)]
+    const LONG_RUNNING: &[u8] = b"sleep 5\n";
+    #[cfg(windows)]
+    const LONG_RUNNING: &[u8] = b"ping -n 6 127.0.0.1\r";
+
     /// The pin's entire point: `done` belongs to the user, so every *automatic*
     /// status writer must bail on it. Enumerated on purpose — each of these is
     /// a separate code path that has taken the status in the past (hooks/bell
@@ -1509,34 +1605,150 @@ mod tests {
         engine.shutdown();
     }
 
+    /// Waits until the pane's shell has no foreground app (fresh panes start
+    /// with only the shell, but give a slow spawn a moment).
+    fn wait_shell_only(pane: &Arc<Pane>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pane.app_running() {
+            assert!(std::time::Instant::now() < deadline, "the pane never settled on its shell");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// F3: a mid-turn request is remembered until Claude moves on — looking at
+    /// the pane turns the chip idle but must not erase "still unanswered".
+    #[test]
+    fn unanswered_request_survives_a_glance_until_claude_moves_on() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let (_ws, _tab, id) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(id).unwrap();
+        let unanswered = || engine.snapshot().panes[0].unanswered_since_ms;
+
+        // Attention outside a turn (no hooks yet, or after Done) is not a pending request.
+        engine.notify_pane(id, NotifyKind::Attention, None, None);
+        assert_eq!(unanswered(), None, "a plain bell is not a Claude request");
+        engine.notify_pane(id, NotifyKind::Progress, None, None);
+        engine.notify_pane(id, NotifyKind::Done, None, None);
+        engine.notify_pane(id, NotifyKind::Attention, None, None);
+        assert_eq!(unanswered(), None, "idle_prompt after the turn is not a pending request");
+
+        // Mid-turn request: recorded, and a repeat keeps the first time.
+        std::thread::sleep(Duration::from_millis(2100)); // past notify_pane's 2 s done-grace window
+        engine.notify_pane(id, NotifyKind::Progress, None, None);
+        engine.notify_pane(id, NotifyKind::Attention, None, None);
+        let first = unanswered().expect("mid-turn attention must be recorded");
+        std::thread::sleep(Duration::from_millis(5));
+        engine.notify_pane(id, NotifyKind::Attention, None, None);
+        assert_eq!(unanswered(), Some(first));
+
+        // A glance resolves the chip but not the request.
+        engine.mark_pane_seen(id);
+        assert_eq!(*pane.status.lock(), PaneStatus::Idle);
+        assert_eq!(unanswered(), Some(first), "looking at the pane is not answering");
+
+        // Claude moving on clears it.
+        engine.notify_pane(id, NotifyKind::Progress, None, None);
+        assert_eq!(unanswered(), None);
+        engine.shutdown();
+    }
+
+    /// F1, visible pane: a mid-turn exit on the pane the user is looking at
+    /// resolves as before (idle, no alert) — and only after two sweep ticks.
+    #[test]
+    fn mid_turn_exit_on_a_visible_pane_resolves_quietly_after_two_ticks() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let (_ws, _tab, id) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(id).unwrap();
+        wait_shell_only(&pane);
+        engine.notify_pane(id, NotifyKind::Progress, None, None);
+        assert_eq!(*pane.status.lock(), PaneStatus::Processing);
+
+        assert!(!engine.sweep_status(&pane), "first tick only notes the exit (debounce)");
+        assert_eq!(*pane.status.lock(), PaneStatus::Processing);
+        assert!(engine.sweep_status(&pane));
+        assert_eq!(*pane.status.lock(), PaneStatus::Idle);
+        assert!(!pane.ended_mid_turn.load(Ordering::SeqCst));
+        assert!(engine.snapshot().notifications.is_empty());
+        engine.shutdown();
+    }
+
+    /// F1, background pane: a mid-turn exit nobody saw stays `waiting` with an
+    /// alert, survives further sweeps, and clears when the user looks.
+    #[test]
+    fn mid_turn_exit_on_a_background_pane_alerts_and_sticks() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let (_ws, _tab, bg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let (_ws2, _tab2, _fg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(bg).unwrap();
+        wait_shell_only(&pane);
+        engine.notify_pane(bg, NotifyKind::Progress, None, None);
+
+        engine.sweep_status(&pane);
+        engine.sweep_status(&pane);
+        assert_eq!(*pane.status.lock(), PaneStatus::Waiting, "an unseen crash must not read as finished");
+        assert!(engine.snapshot().panes.iter().find(|p| p.id == bg).unwrap().ended_mid_turn);
+        assert!(engine.snapshot().notifications.iter().any(|n| n.pane == bg));
+        for _ in 0..3 {
+            engine.sweep_status(&pane);
+        }
+        assert_eq!(*pane.status.lock(), PaneStatus::Waiting, "the alert must stick across sweeps");
+
+        engine.mark_pane_seen(bg);
+        assert_eq!(*pane.status.lock(), PaneStatus::Idle);
+        assert!(!pane.ended_mid_turn.load(Ordering::SeqCst));
+        engine.shutdown();
+    }
+
+    /// F1: a clean exit (SessionEnd → idle before the process goes) is not a crash.
+    #[test]
+    fn clean_exit_is_not_flagged() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let (_ws, _tab, bg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let (_ws2, _tab2, _fg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(bg).unwrap();
+        wait_shell_only(&pane);
+        engine.notify_pane(bg, NotifyKind::Progress, None, None);
+        engine.notify_pane(bg, NotifyKind::Idle, None, None); // SessionEnd hook
+        engine.sweep_status(&pane);
+        engine.sweep_status(&pane);
+        assert_ne!(*pane.status.lock(), PaneStatus::Waiting);
+        assert!(!pane.ended_mid_turn.load(Ordering::SeqCst));
+        engine.shutdown();
+    }
+
     /// The riskiest overwrite path, and the one the test above cannot reach:
     /// a user with no Claude hooks installed pins DONE on a pane where an app
     /// is live and painting. The silence heuristic runs every second and would
     /// call that `processing`.
     ///
-    /// Unix-only: it drives a real `sleep 5` and waits for the PTY's foreground
-    /// process group leader to differ from the shell — foreground-process-group
-    /// semantics that don't map to Windows ConPTY (PowerShell's `sleep` is an
-    /// in-process cmdlet, so no distinct foreground PID appears). On Windows the
-    /// loop would spin to its deadline and fail, so we skip it there; the two
-    /// tests around it are platform-neutral and still cover the pin.
-    #[cfg(unix)]
+    /// It drives a real long-running command and waits for it to take the
+    /// pane's foreground. `Pane::app_running` answers that on both platforms —
+    /// from the foreground process group on Unix, from the shell's live
+    /// children on Windows, where ConPTY has no process groups.
     #[test]
     fn pinned_done_survives_the_silence_heuristic_while_an_app_paints() {
         let engine = Engine::new();
         let (_ws, _tab, id) = engine.create_workspace(None, None, None, 80, 24).unwrap();
         let pane = engine.pane(id).unwrap();
+        pane.answer_cursor_queries();
 
         // The heuristic's live-work branches only engage while a foreground
         // app (not the shell itself) holds the terminal.
-        engine.write_pane(id, b"sleep 5\n").unwrap();
+        engine.write_pane(id, LONG_RUNNING).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let fg = pane.shell_pid();
-            if fg.is_some() && fg != pane.child_pid() {
+            if pane.app_running() {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "`sleep` never took the foreground");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} never took the foreground",
+                String::from_utf8_lossy(LONG_RUNNING).trim(),
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
 
@@ -1552,6 +1764,74 @@ mod tests {
         assert_eq!(*pane.status.lock(), PaneStatus::Done, "the heuristic overwrote the pin");
 
         engine.shutdown();
+    }
+
+    /// The sidebar's working directory, end to end, on the platform where it
+    /// used to come back empty.
+    ///
+    /// Two things have to hold, and the second is the one that is easy to get
+    /// wrong. While a command runs, its directory is the pane's — PowerShell
+    /// hands each command it launches the provider location, so the command
+    /// knows where the user thinks they are even though the shell process
+    /// does not. And once that command exits the answer has to *stay*: the
+    /// shell's own directory is frozen at the one it was spawned in, so
+    /// re-reading it would throw away the truth we just learned.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_pane_reports_the_directory_its_command_runs_in() {
+        let elsewhere = std::env::temp_dir().join(format!("amux-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let want = std::fs::canonicalize(&elsewhere).unwrap();
+
+        let engine = Engine::new();
+        // Spawned with no cwd, so the pane starts at the home directory —
+        // somewhere other than `elsewhere`, which is the point.
+        let (_ws, _tab, id) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(id).unwrap();
+        pane.answer_cursor_queries();
+
+        // One line: move, then hold the pane with a real process.
+        let line = format!("Set-Location '{}'; ping -n 6 127.0.0.1\r", elsewhere.display());
+        engine.write_pane(id, line.as_bytes()).unwrap();
+
+        // Drive the sweeper by hand, exactly as `start_meta_sweeper` does —
+        // storing each result is what lets the next one build on it.
+        let sweep = || {
+            let fresh = crate::meta::compute(&pane);
+            *pane.meta.lock() = fresh.clone();
+            fresh.cwd.map(std::path::PathBuf::from)
+        };
+        let settled = |cwd: Option<std::path::PathBuf>| {
+            cwd.and_then(|c| std::fs::canonicalize(c).ok()) == Some(want.clone())
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if settled(sweep()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane never reported {want:?}; last saw {:?}",
+                pane.meta.lock().cwd,
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Now let `ping` finish and keep sweeping: an idle prompt must not
+        // fall back to the directory the shell was spawned in.
+        let idle_by = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(settled(sweep()), "cwd was dropped once the command exited");
+            if !pane.app_running() {
+                break;
+            }
+            assert!(std::time::Instant::now() < idle_by, "`ping` never exited");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     /// Each tab owns a separate split tree, so a divider path means nothing

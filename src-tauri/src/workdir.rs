@@ -72,7 +72,7 @@ fn err(e: impl std::fmt::Display) -> String {
 
 /// Run git in `root`; returns the exit code and up to MAX_OUTPUT of stdout.
 fn git(root: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
-    let mut child = Command::new("git")
+    let mut child = crate::chat::no_window(&mut Command::new("git"))
         .arg("--no-optional-locks")
         .args(["-c", "core.quotepath=off", "-C"])
         .arg(root)
@@ -138,8 +138,39 @@ fn still_inside(root: &Path, full: &Path) -> bool {
     }
 }
 
+/// `canonicalize` on Windows returns a verbatim path (`\\?\C:\work`), which
+/// git does not take reliably and the page cannot match against the
+/// `C:\work\file` paths Claude reports. Drop the prefix for an ordinary drive
+/// path (a verbatim UNC share keeps it: there is no shorter spelling).
+fn plain(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
+/// A root as the page gets it: `/`-separated on every platform, the way
+/// `git rev-parse --show-toplevel` already spells it on Windows (`C:/work`),
+/// so the page compares paths with one separator (it turns Claude's `C:\work\x`
+/// into `C:/work/x` the same way, in `normPath`).
+fn page_path(p: &Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
 fn root_of(cwd: &Path) -> Result<WorkRoot, String> {
-    let cwd = cwd.canonicalize().map_err(|e| format!("작업 폴더를 열 수 없습니다: {e}"))?;
+    let cwd = plain(cwd.canonicalize().map_err(|e| format!("작업 폴더를 열 수 없습니다: {e}"))?);
     if let Ok((Some(0), out)) = git(&cwd, &["rev-parse", "--show-toplevel"], None) {
         let top = String::from_utf8_lossy(&out).trim().to_string();
         if !top.is_empty() {
@@ -154,7 +185,7 @@ fn root_of(cwd: &Path) -> Result<WorkRoot, String> {
             return Ok(WorkRoot { root: top, git: true, branch });
         }
     }
-    Ok(WorkRoot { root: cwd.to_string_lossy().into_owned(), git: false, branch: None })
+    Ok(WorkRoot { root: page_path(&cwd), git: false, branch: None })
 }
 
 fn list_dir(root: &str, rel: &str, in_git: bool) -> Result<Vec<Entry>, String> {
@@ -414,7 +445,7 @@ mod tests {
         let dir = repo();
         let r = root_of(&dir.join("sub")).unwrap();
         assert!(r.git);
-        assert_eq!(PathBuf::from(&r.root), dir);
+        assert_eq!(r.root, page_path(&plain(dir.clone())));
         assert_eq!(r.branch.as_deref(), Some("main"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -489,6 +520,9 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
         let r = root_of(&dir).unwrap();
         assert!(!r.git);
+        // `canonicalize` hands back `\\?\C:\...` on Windows; the page gets
+        // `C:/...`, the same spelling git uses for a repository's root.
+        assert!(!r.root.contains('\\') && !r.root.starts_with("//?/"), "{}", r.root);
         let names: Vec<String> = list_dir(&r.root, "", false).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, vec!["src".to_string(), "main.py".to_string()]);
         let _ = fs::remove_dir_all(&dir);

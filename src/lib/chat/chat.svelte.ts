@@ -25,7 +25,7 @@ import {
   type SubEntry,
 } from "../ipc";
 import { app, paneInfo, recordCommand, tabOfPane } from "../state.svelte";
-import { subs } from "./subagentColumn.svelte";
+import { subs } from "./subagentColumn.svelte.js";
 import { lastTermOf } from "./subagentLinks.svelte";
 import { running } from "./subagents";
 import { initSubPanels } from "./subPanels.svelte";

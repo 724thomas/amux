@@ -22,6 +22,7 @@
 
 import { isHunkList, type Hunk } from "./diff";
 import { completeField } from "./partialJson";
+import { normPath } from "./paths";
 
 export type ChatStatus = "starting" | "idle" | "working" | "waiting" | "exited";
 
@@ -314,11 +315,14 @@ type ToolItem = Extract<ChatItem, { kind: "tool" }>;
 
 function inputPath(input: Json): string | null {
   const p = input?.file_path ?? input?.notebook_path;
-  return typeof p === "string" && p ? p : null;
+  return typeof p === "string" && p ? normPath(p) : null;
 }
 
-/** A file tool's target became known. */
-function noteFile(m: ChatModel, row: ToolItem, path: string) {
+/** A file tool's target became known. Stored in one spelling (`C:/a/b` on
+ *  Windows, see `normPath`): the file panel keys tabs by it and matches it
+ *  against its root, which git spells with `/`. */
+function noteFile(m: ChatModel, row: ToolItem, raw: string) {
+  const path = normPath(raw);
   row.path = path;
   if (EDIT_TOOLS.has(row.name)) {
     m.focus = { toolUseId: row.toolUseId, path, tool: row.name };

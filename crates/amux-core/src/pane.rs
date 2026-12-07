@@ -7,7 +7,7 @@
 //! handed to the registered output sink (the Tauri layer's IPC channel).
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use amux_protocol::{env_keys, PaneId, PaneMeta, PaneNotification, PaneStatus, TabId, WorkspaceId};
@@ -83,6 +83,18 @@ pub struct Pane {
     /// it sees "foreground is the shell" and resolves every hook-set
     /// processing/waiting status straight back to idle.
     pub chat: AtomicBool,
+    /// The sweeper saw the hook-managed app gone for one tick while a turn was
+    /// in flight. A process snapshot can fail for a tick and make a live app
+    /// look exited, so the mid-turn verdict waits for a second tick.
+    pub exit_seen: AtomicBool,
+    /// Claude ended while a turn was in flight (crash, kill, or an exit whose
+    /// SessionEnd hook never arrived) on a pane the user wasn't looking at.
+    /// Keeps the pane `waiting` until the user looks or something runs again.
+    pub ended_mid_turn: AtomicBool,
+    /// Epoch ms of the first mid-turn permission/input request that has not
+    /// been answered yet (0 = none). Unlike the `waiting` chip, merely looking
+    /// at the pane does not clear it: only Claude moving on does.
+    pub unanswered_since_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +190,9 @@ impl Pane {
             last_done_at: Mutex::new(None),
             claude_session: Mutex::new(None),
             chat: AtomicBool::new(false),
+            exit_seen: AtomicBool::new(false),
+            ended_mid_turn: AtomicBool::new(false),
+            unanswered_since_ms: AtomicU64::new(0),
         });
 
         // Reader thread: PTY → term state → tail buffer → sink.
@@ -300,12 +315,13 @@ impl Pane {
     ///
     /// Unix-only: `process_group_leader` (tcgetpgrp on the PTY master) has no
     /// Windows counterpart — ConPTY has no process groups — and portable-pty
-    /// only defines the method under `#[cfg(unix)]`. On Windows we return None,
-    /// which every caller already treats as "unknown": cwd/git meta fall back
-    /// to empty, and the silence heuristic to its shell-is-foreground path
-    /// (Windows status is driven by the Claude hooks instead — see
-    /// scripts/install-claude-hooks.py). Keeping the Unix arm byte-for-byte
-    /// identical means no behavior change on Linux/macOS.
+    /// only defines the method under `#[cfg(unix)]`, so we return None there.
+    ///
+    /// Windows callers do not use this. They ask the pane's process tree
+    /// instead (`win_proc`), which answers the same questions: `app_running`
+    /// below, and `meta::compute`'s choice of which process to read cwd from.
+    /// Keeping the Unix arm byte-for-byte identical means no behavior change
+    /// on Linux/macOS.
     pub fn shell_pid(&self) -> Option<u32> {
         #[cfg(unix)]
         {
@@ -329,8 +345,50 @@ impl Pane {
         self.child_pid
     }
 
+    /// Whether a foreground command/app (not just the shell) is running in the
+    /// pane right now — the signal the status state machine uses to tell
+    /// "running a command" from "sitting idle at the prompt".
+    ///
+    /// Unix: the foreground process group differs from the shell.
+    /// Windows: ConPTY has no foreground process group, so we approximate with
+    /// "the pane's shell has a live child process" — external commands (claude,
+    /// node, npm, git, ...) run as children of `powershell.exe`. Pure in-process
+    /// PowerShell cmdlet work (e.g. `Start-Sleep`, `1..9 | %{...}`) spawns no
+    /// child and won't register, which is acceptable: amux runs external agents.
+    pub fn app_running(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let fg = self.shell_pid();
+            fg.is_some() && fg != self.child_pid()
+        }
+        #[cfg(windows)]
+        {
+            self.child_pid()
+                .is_some_and(|shell| !crate::win_proc::tree().children_of(shell).is_empty())
+        }
+    }
+
     pub fn kill(&self) {
         let _ = self.killer.lock().kill();
+    }
+
+    /// Stand in for the frontend terminal, for tests that drive a real shell.
+    ///
+    /// ConPTY asks for the cursor position (`ESC[6n`) as the shell starts and
+    /// will not pump its output until something answers; PSReadLine re-asks on
+    /// every redraw. xterm.js does this in the real app, so headless tests
+    /// must. Inert on Unix, where nothing asks.
+    #[cfg(test)]
+    pub(crate) fn answer_cursor_queries(self: &Arc<Self>) {
+        let responder = Arc::clone(self);
+        self.set_sink(Box::new(move |chunk| {
+            const DSR: &[u8] = b"\x1b[6n";
+            for w in chunk.windows(DSR.len()) {
+                if w == DSR {
+                    let _ = responder.write(b"\x1b[1;1R");
+                }
+            }
+        }));
     }
 }
 
@@ -354,7 +412,9 @@ mod tests {
         )
         .expect("spawn pane");
 
-        pane.write(b"echo amux-$((40+2))\n").expect("write");
+        pane.answer_cursor_queries();
+
+        pane.write(b"echo amux-$((40+2))\r").expect("write");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -362,7 +422,15 @@ mod tests {
             if screen.contains("amux-42") {
                 break;
             }
-            assert!(Instant::now() < deadline, "screen never showed output:\n{screen}");
+            if Instant::now() >= deadline {
+                let tail = pane.tail.lock();
+                panic!(
+                    "screen never showed 'amux-42'.\n--- read_screen() ({} chars) ---\n{screen}\n--- raw tail ({} bytes) ---\n{}\n--- end ---",
+                    screen.len(),
+                    tail.len(),
+                    String::from_utf8_lossy(&tail),
+                );
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
 
@@ -383,8 +451,18 @@ mod tests {
             |_| {},
         )
         .expect("spawn pane");
-        pane.write(b"echo replay-me\n").expect("write");
-        std::thread::sleep(Duration::from_millis(1500));
+        pane.answer_cursor_queries();
+        pane.write(b"echo replay-me\r").expect("write");
+
+        // Wait until the shell has actually produced the output into the tail,
+        // then attach a *late* collector that must receive it via tail replay.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if String::from_utf8_lossy(pane.tail.lock().as_slice()).contains("replay-me") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         pane.set_sink(Box::new(move |chunk| {

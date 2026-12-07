@@ -62,6 +62,7 @@
     type Span,
   } from "./codeView";
   import { shortPath } from "./format";
+  import { isAbsPath, parentDir } from "./paths";
 
   type ToolItem = Extract<ChatItem, { kind: "tool" }>;
 
@@ -243,9 +244,10 @@
     if (dead) return null;
     const rel = r ? relOf(path) : null;
     if (r && rel !== null) return { root: r.root, rel, inside: true };
-    const cut = path.lastIndexOf("/");
-    if (!path.startsWith("/") || cut <= 0) return null;
-    const dir = path.slice(0, cut);
+    // `path` is already `/`-separated (`C:/a/b` on Windows, see `normPath`).
+    if (!isAbsPath(path)) return null;
+    const dir = parentDir(path);
+    if (!dir) return null;
     let hit = otherRoots.get(dir);
     if (!hit) {
       hit = workRoot(dir).catch(() => null);

@@ -45,6 +45,7 @@
   import { THEMES, themeById } from "./themes";
   import { openChatInNewTab } from "./chat/chat.svelte";
   import { paneOfWorkspace } from "./state.svelte";
+  import { normPath } from "./chat/paths";
 
   const snapshot = $derived(app.snapshot);
   // 지금 봐야 할 에이전트 (🟡 waiting → 🟢 processed, 오래된 순) — 하단 패널.
@@ -140,7 +141,7 @@
 
   function shortCwd(cwd: string | null): string {
     if (!cwd) return "";
-    const parts = cwd.split("/").filter(Boolean);
+    const parts = normPath(cwd).split("/").filter(Boolean);
     return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : cwd;
   }
 

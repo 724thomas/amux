@@ -155,6 +155,16 @@ pub struct PaneInfo {
     /// on screen and that a chat process owns the pane's agent status.
     #[serde(default)]
     pub chat: bool,
+    /// Epoch ms of the oldest mid-turn permission/input request Claude is
+    /// still blocked on. Survives the user merely looking at the pane (which
+    /// turns the `waiting` chip idle), so supervisors can tell "seen" from
+    /// "answered". `None` when nothing is pending.
+    #[serde(default)]
+    pub unanswered_since_ms: Option<u64>,
+    /// Claude ended while a turn was in flight without saying goodbye (crash,
+    /// kill, or an exit whose SessionEnd hook never arrived).
+    #[serde(default)]
+    pub ended_mid_turn: bool,
 }
 
 /// One tab: a named screen holding its own split tree. Exactly one tab per
@@ -253,6 +263,65 @@ pub mod rpc_codes {
     pub const NOT_FOUND: i64 = -32000;
     /// Pane exists but its process has exited.
     pub const PANE_EXITED: i64 = -32001;
+}
+
+/// Per-user configuration directory, the one every amux tool has to agree on:
+/// the app writes `amux/session.json` here, the phone sidecar keeps its
+/// certificate authority in `amux/ca/`, and `scripts/capture-session.py` reads
+/// the session back. Two tools disagreeing means a session that never restores
+/// or a phone that has to be paired again.
+///
+/// `XDG_CONFIG_HOME` wins everywhere — it is set on purpose, by someone who
+/// means it. After that the platforms part ways, and Windows deliberately does
+/// *not* consult `$HOME`: Windows has no `$HOME` of its own, but Git Bash and
+/// MSYS invent one for the shells they launch. Honouring it would put the
+/// config under `C:\Users\<you>\.config` for anything started from such a
+/// shell and under `%APPDATA%` for the app started from its shortcut — one
+/// machine, two config directories, decided by which terminal you happened to
+/// open.
+pub fn config_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+
+    if let Some(explicit) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config"))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+/// The user's home folder, as Claude Code itself resolves it (Node's
+/// `os.homedir()`): `$HOME` on Unix, `%USERPROFILE%` on Windows.
+///
+/// Windows ignores `$HOME` for the same reason as [`config_dir`]: Git Bash and
+/// MSYS invent one for the shells they launch, while the app started from its
+/// shortcut has none at all. Reading `$HOME` there made every lookup under
+/// `~/.claude` fail with "no home directory" for the installed app.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.filter(|h| !h.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// Claude Code's state directory: `$CLAUDE_CONFIG_DIR` when set, else
+/// `~/.claude` (see [`home_dir`]). Transcripts (`projects/`), the live
+/// session registry (`sessions/`) and the credentials file all live here.
+pub fn claude_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    home_dir().map(|h| h.join(".claude"))
 }
 
 /// Canonical local-socket name both the app (server) and the `amux` CLI

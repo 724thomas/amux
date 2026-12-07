@@ -13,10 +13,11 @@
 import { emit, listen } from "@tauri-apps/api/event";
 import { untrack } from "svelte";
 import { workRead, workRoot, type PaneId } from "../ipc";
+import { parentDir } from "./paths";
 import { chats } from "./chat.svelte";
 import { popOut, popout } from "./popout.svelte";
 import { settings } from "../settings.svelte";
-import { subs as cards } from "./subagentColumn.svelte";
+import { subs as cards } from "./subagentColumn.svelte.js";
 import type { ChatItem, ChatModel } from "./reducer";
 
 export const SUBS_EVENT = "files:subs";
@@ -174,10 +175,10 @@ async function readBefore(m: ChatModel, row: ToolItem) {
   if (!path) return;
   const content = typeof row.input.content === "string" ? row.input.content : null;
   try {
-    const cut = path.lastIndexOf("/");
-    const r = await workRoot(cut > 0 ? path.slice(0, cut) : "/");
-    if (!path.startsWith(r.root + "/")) return;
-    const f = await workRead(r.root, path.slice(r.root.length + 1));
+    const r = await workRoot(parentDir(path) || "/");
+    const base = r.root.endsWith("/") ? r.root : r.root + "/";
+    if (!path.startsWith(base)) return;
+    const f = await workRead(r.root, path.slice(base.length));
     const text = f.kind === "missing" ? "" : f.kind === "text" && !f.truncated ? f.text : null;
     // Read after the write already (or unreadable): there is no "before".
     if (text === null || text === content) return;
