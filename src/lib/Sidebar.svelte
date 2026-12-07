@@ -40,6 +40,7 @@
     toggleShowLastInput,
     toggleShowComposer,
     toggleChatByDefault,
+    toggleAutoFilesPanel,
   } from "./settings.svelte";
   import { THEMES, themeById } from "./themes";
   import { openChatInNewTab } from "./chat/chat.svelte";
@@ -491,6 +492,25 @@
             <span class="knob"></span>
           </button>
         </div>
+
+        <!-- 파일 수정 팝업: 채팅의 Claude 가 파일을 고치기 시작하면 팝업 창(또는
+             대화 옆 파일 칸)을 저절로 열지. 끄면 ⧉ / 📂 로 직접 열 때만 보인다. -->
+        <div
+          class="settings-row toggle-control"
+          title="켜면 채팅의 Claude 가 파일을 고치기 시작할 때 'amux 파일 보기' 팝업 창이 저절로 열리고 고치는 모습이 실시간으로 보입니다 (팝업을 못 열면 대화 오른쪽에 파일 칸이 열립니다). 끄면 저절로 열리지 않고, 📂 나 ⧉ 로 직접 열었을 때만 보입니다."
+        >
+          <span class="font-label">파일 수정 팝업</span>
+          <button
+            class="switch"
+            class:on={settings.autoFilesPanel}
+            role="switch"
+            aria-checked={settings.autoFilesPanel}
+            aria-label="파일 수정 팝업 토글"
+            onclick={toggleAutoFilesPanel}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
       </div>
     {/if}
     <button
@@ -498,7 +518,7 @@
       class:open={settingsOpen}
       aria-expanded={settingsOpen}
       aria-label="설정"
-      title="설정 (테마, 글꼴 크기, 직전 명령 표시, 하단 입력창, 기본 채팅 모드)"
+      title="설정 (테마, 글꼴 크기, 직전 명령 표시, 하단 입력창, 기본 채팅 모드, 파일 수정 팝업)"
       onclick={() => {
         settingsOpen = !settingsOpen;
         themeMenuOpen = false;

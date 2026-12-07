@@ -275,6 +275,8 @@ export interface ChatStartOptions {
   resume?: string | null;
   /** `claude --effort` (low, medium, high, xhigh, max); null: Claude's own. */
   effort?: string | null;
+  /** `claude --name` for a new conversation (ignored with `resume`). */
+  name?: string | null;
 }
 
 export const chatStart = (pane: PaneId, opts: ChatStartOptions = {}) =>
@@ -284,7 +286,14 @@ export const chatStart = (pane: PaneId, opts: ChatStartOptions = {}) =>
     permissionMode: opts.permissionMode ?? null,
     resume: opts.resume ?? null,
     effort: opts.effort ?? null,
+    name: opts.name ?? null,
   });
+
+/** Begin a new conversation named `name` in Claude Code's own UI (hidden),
+ *  so `claude --resume` lists it; its session id, or null when the chat must
+ *  start one itself (src-tauri/src/named.rs). */
+export const chatNamedSession = (pane: PaneId, name: string) =>
+  invoke<string | null>("chat_named_session", { pane, name });
 
 export const chatWrite = (pane: PaneId, gen: number, line: string) =>
   invoke<void>("chat_write", { pane, gen, line });

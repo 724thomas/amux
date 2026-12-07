@@ -26,6 +26,12 @@ import {
 } from "./state.svelte";
 import { adjustFontSize, resetFontSize } from "./settings.svelte";
 import { toggleChat } from "./chat/chat.svelte";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+async function toggleFullscreen() {
+  const win = getCurrentWindow();
+  await win.setFullscreen(!(await win.isFullscreen()));
+}
 
 /**
  * macOS에서는 복사·붙여넣기가 Ctrl이 아니라 Cmd(metaKey) 조합이다. 앱 단축키는
@@ -210,6 +216,13 @@ function dispatch(e: KeyboardEvent): boolean {
   }
 
   if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+    // Alt+Enter → toggle window fullscreen. Taken from the terminal too: a
+    // newline for Claude Code is Shift+Enter there (Terminal.svelte), and
+    // handleKey's stamp keeps the two listeners from flipping it twice.
+    if (e.key === "Enter") {
+      void toggleFullscreen();
+      return true;
+    }
     // Alt+1..9 → jump to the Nth tab of the workspace on screen.
     if (/^Digit[1-9]$/.test(e.code)) {
       focusTabByIndex(Number(e.code.slice(5)) - 1);

@@ -9,6 +9,8 @@
   "permissions": [
     "core:default",
     "core:window:allow-destroy",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
     "opener:default",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"

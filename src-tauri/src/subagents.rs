@@ -206,7 +206,7 @@ pub struct Subagents {
     pub(crate) projects: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
-fn find_project(home: &Path, session: &str) -> Option<PathBuf> {
+pub(crate) fn find_project(home: &Path, session: &str) -> Option<PathBuf> {
     for entry in fs::read_dir(home.join("projects")).ok()?.flatten() {
         let p = entry.path();
         if p.join(format!("{session}.jsonl")).is_file() || p.join(session).is_dir() {

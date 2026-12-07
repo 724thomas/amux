@@ -6,6 +6,7 @@ use tauri::{Emitter, Manager};
 mod chat;
 mod commands;
 mod handoff;
+mod named;
 mod popout;
 mod subagents;
 mod workdir;
@@ -68,6 +69,7 @@ pub fn run() {
             chat::chat_write,
             chat::chat_stop,
             chat::chat_running,
+            named::chat_named_session,
             workdir::work_root,
             workdir::work_list,
             workdir::work_status,

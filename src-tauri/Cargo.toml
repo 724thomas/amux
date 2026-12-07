@@ -23,3 +23,7 @@ tracing-subscriber = { workspace = true }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-clipboard-manager = "2.3.2"
+# A hidden Claude Code UI that names a new chat's conversation (named.rs);
+# the same version amux-core runs the panes with.
+portable-pty = "0.9.0"
+uuid = { workspace = true }

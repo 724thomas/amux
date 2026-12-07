@@ -47,7 +47,7 @@ static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 /// Variables that tell a process it runs inside a particular Claude Code
 /// session. amux itself may have been started from inside one (a dev build
 /// launched from an agent's shell); the chat must not inherit that identity.
-const SESSION_IDENTITY_ENV: &[&str] = &[
+pub(crate) const SESSION_IDENTITY_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -80,12 +80,15 @@ SVG rules: one self-contained <svg> element with a viewBox, drawn for a white ba
 /// `max` only as a start flag, so picking it restarts the chat.
 const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// The `claude` command line of a chat.
+/// The `claude` command line of a chat. `name` names a new conversation
+/// (`--name`, which `claude --resume <name>` finds); a resumed one keeps its
+/// own, so it goes out only without `resume`.
 fn chat_args(
     model: Option<&str>,
     permission_mode: Option<&str>,
     resume: Option<&str>,
     effort: Option<&str>,
+    name: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -115,6 +118,7 @@ fn chat_args(
     flag("--permission-mode", permission_mode);
     flag("--resume", resume);
     flag("--effort", effort.filter(|e| EFFORT_LEVELS.contains(e)));
+    flag("--name", name.filter(|_| resume.is_none_or(str::is_empty)));
     args
 }
 
@@ -147,7 +151,7 @@ fn err(e: impl std::fmt::Display) -> String {
 /// Where `claude` lives. `$AMUX_CLAUDE_BIN` wins; then `$PATH`; then the
 /// places the installers put it. A desktop launcher's `$PATH` often lacks
 /// `~/.local/bin`, where the native installer links the binary.
-fn find_claude() -> Option<PathBuf> {
+pub(crate) fn find_claude() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("AMUX_CLAUDE_BIN") {
         if !explicit.is_empty() {
             return Some(explicit.into());
@@ -320,9 +324,21 @@ fn status_signal(value: &Value) -> Option<(NotifyKind, Option<String>, Option<St
     }
 }
 
+/// The folder a pane's chat runs in: the pane's shell's, else the home folder.
+pub(crate) fn chat_cwd(engine: &Engine, pane: PaneId) -> Result<Option<PathBuf>, String> {
+    let info = engine.pane(pane).map_err(err)?;
+    let cwd = info.meta.lock().cwd.clone();
+    Ok(cwd
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from)))
+}
+
 /// Start (or restart) a structured Claude chat in `pane`. Returns the
-/// generation number every event of this chat will carry.
+/// generation number every event of this chat will carry. `name`: see
+/// `chat_args`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn chat_start(
     app: AppHandle,
     engine: State<'_, Arc<Engine>>,
@@ -332,6 +348,7 @@ pub fn chat_start(
     permission_mode: Option<String>,
     resume: Option<String>,
     effort: Option<String>,
+    name: Option<String>,
 ) -> Result<u64, String> {
     let engine = engine.inner();
     let chats = chats.inner();
@@ -341,17 +358,16 @@ pub fn chat_start(
     })?;
     chats.stop(pane);
 
-    let cwd = info
-        .meta
-        .lock()
-        .cwd
-        .clone()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let cwd = chat_cwd(engine, pane)?;
 
     let mut cmd = Command::new(&claude);
-    cmd.args(chat_args(model.as_deref(), permission_mode.as_deref(), resume.as_deref(), effort.as_deref()));
+    cmd.args(chat_args(
+        model.as_deref(),
+        permission_mode.as_deref(),
+        resume.as_deref(),
+        effort.as_deref(),
+        name.as_deref(),
+    ));
     if let Some(cwd) = &cwd {
         cmd.current_dir(cwd);
     }
@@ -603,7 +619,7 @@ mod tests {
     fn real_cli_answers_initialize() {
         let claude = find_claude().expect("claude on this machine");
         let mut cmd = Command::new(claude);
-        cmd.args(chat_args(None, None, None, None)).arg("--no-session-persistence");
+        cmd.args(chat_args(None, None, None, None, None)).arg("--no-session-persistence");
         for key in SESSION_IDENTITY_ENV {
             cmd.env_remove(key);
         }
@@ -650,15 +666,18 @@ mod tests {
 
     #[test]
     fn argv_tells_claude_about_diagrams_and_passes_options() {
-        let args = chat_args(Some("opus"), Some("manual"), Some(""), Some("max"));
+        let args = chat_args(Some("opus"), Some("manual"), Some(""), Some("max"), Some("claude/chat"));
         let at = args.iter().position(|a| a == "--append-system-prompt").unwrap();
         assert!(args[at + 1].contains("```mermaid"));
         assert!(args.windows(2).any(|w| w[0] == "--model" && w[1] == "opus"));
         assert!(args.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "manual"));
         assert!(!args.iter().any(|a| a == "--resume"), "empty resume adds no flag");
         assert!(args.windows(2).any(|w| w[0] == "--effort" && w[1] == "max"));
-        let odd = chat_args(None, None, None, Some("--dangerously-skip-permissions"));
+        assert!(args.windows(2).any(|w| w[0] == "--name" && w[1] == "claude/chat"), "a new conversation is named");
+        let odd = chat_args(None, None, None, Some("--dangerously-skip-permissions"), None);
         assert!(!odd.iter().any(|a| a == "--effort" || a.starts_with("--dangerously")), "only known levels pass");
+        let resumed = chat_args(None, None, Some("abc-123"), None, Some("claude/chat"));
+        assert!(!resumed.iter().any(|a| a == "--name"), "a resumed conversation keeps its own name");
     }
 
     #[test]

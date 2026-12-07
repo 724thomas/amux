@@ -15,6 +15,7 @@ import { untrack } from "svelte";
 import { workRead, workRoot, type PaneId } from "../ipc";
 import { chats } from "./chat.svelte";
 import { popOut, popout } from "./popout.svelte";
+import { settings } from "../settings.svelte";
 import { subs as cards } from "./subagentColumn.svelte";
 import type { ChatItem, ChatModel } from "./reducer";
 
@@ -157,6 +158,8 @@ function publish(pane: PaneId, m: ChatModel) {
  *  after it), unless the person placed the panel themselves during this
  *  request. Without taking the keyboard: nobody asked for the window. */
 function wantCells(pane: PaneId) {
+  // 설정 "파일 수정 팝업" off: no window and no panel opened by themselves.
+  if (!settings.autoFilesPanel) return;
   const s = chats.byPane[pane];
   if (!s || s.holdSeq === s.model.userSeq) return;
   s.panel = "open";

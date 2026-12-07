@@ -11,6 +11,7 @@
 import { listen } from "@tauri-apps/api/event";
 import {
   chatHandback,
+  chatNamedSession,
   chatRunning,
   chatStart,
   chatStop,
@@ -23,7 +24,7 @@ import {
   type PaneId,
   type SubEntry,
 } from "../ipc";
-import { paneInfo, recordCommand } from "../state.svelte";
+import { app, paneInfo, recordCommand, tabOfPane } from "../state.svelte";
 import { subs } from "./subagentColumn.svelte";
 import { lastTermOf } from "./subagentLinks.svelte";
 import { running } from "./subagents";
@@ -78,6 +79,9 @@ export interface ChatSession {
   /** The effort the person picked here, given to every (re)start as
    *  `--effort` so a restart keeps it. null: Claude's own setting. */
   effortPick: string | null;
+  /** A new conversation not yet begun in Claude Code's own UI: its first
+   *  message names it there first (see `nameBeforeFirst`). */
+  nameFirst: boolean;
 }
 
 export interface ChatHistory {
@@ -104,6 +108,7 @@ function newSession(model: ChatModel = createModel()): ChatSession {
     closedAt: 0,
     history: null,
     effortPick: null,
+    nameFirst: false,
   };
 }
 
@@ -250,6 +255,60 @@ function flagMode(mode: string | null): string | null {
   return mode === "default" ? "manual" : mode;
 }
 
+/** What a new conversation in `pane` is called: "<workspace>/<tab>", the
+ *  names on screen (a tab nobody named is "탭 1" and so on). */
+function chatName(pane: PaneId): string | null {
+  const ws = app.snapshot?.workspaces.find((w) => w.id === paneInfo(pane)?.workspace);
+  const tab = tabOfPane(pane);
+  return ws && tab ? `${ws.name}/${tab.name}` : null;
+}
+
+/** A new conversation for `pane`, begun in Claude Code's own UI under its
+ *  name so that `claude --resume` lists it; null when that did not work out. */
+async function namedSession(pane: PaneId, name: string): Promise<string | null> {
+  try {
+    return await chatNamedSession(pane, name);
+  } catch {
+    return null; // an older backend, or the pane is gone
+  }
+}
+
+const naming = new Map<PaneId, Promise<void>>();
+
+/** Before the first message of a new conversation: begin the conversation in
+ *  Claude Code's own UI under "<workspace>/<tab>" so that `claude --resume`
+ *  lists it, and carry it on in a fresh chat process (the running one has no
+ *  conversation yet, nothing is lost). Only now, not when the chat opens: a
+ *  chat closed without a message leaves nothing in that list. When it does
+ *  not work out (a folder nobody trusted, say), the running process stays,
+ *  started with `--name`. Messages sent meanwhile wait for it. */
+function nameBeforeFirst(pane: PaneId, s: ChatSession): Promise<void> {
+  const pending = naming.get(pane);
+  if (pending) return pending;
+  const m = s.model;
+  if (!s.nameFirst || m.sessionId) return Promise.resolve();
+  s.nameFirst = false;
+  const name = chatName(pane);
+  if (!name) return Promise.resolve();
+  const run = (async () => {
+    const before = m.status;
+    m.status = "starting";
+    const from = await namedSession(pane, name);
+    // "새 대화" meanwhile: that conversation is another one, leave it be.
+    if (from && s.model === m && !m.sessionId) {
+      // Known before the start below can fail: reopening the chat then
+      // continues this named conversation instead of naming another.
+      m.sessionId = from;
+      await startProcess(pane, from);
+    } else if (m.status === "starting") {
+      m.status = before;
+    }
+  })();
+  naming.set(pane, run);
+  void run.finally(() => naming.delete(pane));
+  return run;
+}
+
 function startProcess(pane: PaneId, resume: string | null): Promise<void> {
   const pending = starting.get(pane);
   if (pending) return pending;
@@ -262,8 +321,14 @@ function startProcess(pane: PaneId, resume: string | null): Promise<void> {
     early.set(pane, []);
     try {
       const startedMs = Date.now();
+      // Every new conversation comes through here (a first chat, "새 대화",
+      // a restored chat pane that had none). Its first message names it in
+      // Claude Code's own UI (nameBeforeFirst); till then, and for good where
+      // that does not work out, `--name` carries the name.
+      if (resume === null) s.nameFirst = true;
       const gen = await chatStart(pane, {
         resume,
+        name: resume === null ? chatName(pane) : null,
         model: s.model.model,
         permissionMode: flagMode(s.model.permissionMode),
         effort: s.effortPick,
@@ -516,13 +581,16 @@ async function respond(pane: PaneId, id: string, response: Record<string, unknow
   }
 }
 
-/** Send one user message. Starts (or restarts) Claude first when needed;
+/** Send one user message. Starts (or restarts) Claude first when needed, and
+ *  names a new conversation before its first message (nameBeforeFirst);
  *  while a turn runs, the message queues and runs right after it. */
 export async function sendMessage(pane: PaneId, text: string): Promise<boolean> {
   const s = chats.byPane[pane];
   const body = text.trim();
   if (!s || !body) return false;
   if (s.gen === null) await startProcess(pane, s.model.sessionId);
+  if (s.gen === null) return false;
+  await nameBeforeFirst(pane, s);
   if (s.gen === null) return false;
   noteUserSent(s.model, body);
   try {

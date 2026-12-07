@@ -104,6 +104,8 @@
   // panel here, put it back from the pop-out) stands until their next message.
   let popping = false;
   function wantPanel() {
+    // 설정 "파일 수정 팝업" off: files show only where the person puts them.
+    if (!settings.autoFilesPanel) return;
     if (!s || !m || popped || popping) return;
     if (s.holdSeq === m.userSeq) return;
     popping = true;
@@ -1045,7 +1047,9 @@
             <div class="notice {item.tone}">{item.text}</div>
           {/if}
         {/each}
-        {#if status === "working" && !streamingText}
+        {#if m.compacting}
+          <div class="working"><span class="spin"></span>대화를 요약하는 중입니다 (compact)</div>
+        {:else if status === "working" && !streamingText}
           <div class="working"><span class="spin"></span>Claude 가 작업 중입니다</div>
         {:else if status === "starting"}
           <div class="working"><span class="spin"></span>Claude 를 시작하는 중입니다</div>

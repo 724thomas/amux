@@ -160,10 +160,13 @@ export interface ChatModel {
   /** That model's context window, from a turn's `result.modelUsage`. */
   ctxWindow: number | null;
   cwd: string | null;
-  /** User messages sent whose `result` has not arrived yet. */
+  /** Turns that have started or been asked for and not ended: raised by our
+   *  sends and by `system/init`, cleared by `result` (see `applyResult`). */
   pendingTurns: number;
   /** The CLI is between "requesting" and the first streamed token. */
   requesting: boolean;
+  /** Claude Code is summarizing the conversation (`status: "compacting"`). */
+  compacting: boolean;
   exitCode: string | null;
   stderrTail: string[];
   /** `${api_message_id}:${block index}` → item id of a streaming block. */
@@ -241,6 +244,7 @@ export function createModel(): ChatModel {
     cwd: null,
     pendingTurns: 0,
     requesting: false,
+    compacting: false,
     exitCode: null,
     stderrTail: [],
     streamKeys: {},
@@ -691,7 +695,10 @@ function applyAssistant(m: ChatModel, obj: Json) {
 function applyUser(m: ChatModel, obj: Json) {
   const content = obj.message?.content;
   if (typeof content === "string") {
-    if (content.includes("[Request interrupted")) notice(m, "info", "중지했습니다.");
+    // Not the summary a compaction leaves (`isSynthetic`; it can quote an
+    // earlier interrupt marker) nor the echo of a slash command we sent.
+    const ours = obj.isSynthetic === true || obj.isCompactSummary === true || obj.isReplay === true;
+    if (!ours && content.includes("[Request interrupted")) notice(m, "info", "중지했습니다.");
     return;
   }
   const results = (content ?? []).filter((b: Json) => b?.type === "tool_result");
@@ -822,8 +829,28 @@ function applyControlResponse(m: ChatModel, obj: Json) {
   }
 }
 
+/** "47.0만" for 470,000 tokens, "8,319" below ten thousand. */
+function tokensKo(n: number): string {
+  return n >= 10_000 ? `${(n / 10_000).toFixed(1)}만` : n.toLocaleString("en-US");
+}
+
+/** Claude Code summarized the conversation (`system/compact_boundary`): by
+ *  itself when the context got near its limit (`trigger: "auto"`), or on
+ *  `/compact`. A terminal shows this; here it would pass without a trace. */
+function applyCompacted(m: ChatModel, meta: Json) {
+  m.compacting = false;
+  const pre = typeof meta.pre_tokens === "number" ? meta.pre_tokens : null;
+  const post = typeof meta.post_tokens === "number" ? meta.post_tokens : null;
+  const size = pre !== null && post !== null ? ` (${tokensKo(pre)} → ${tokensKo(post)} 토큰)` : "";
+  const what = meta.trigger === "manual" ? "대화를 요약했습니다" : "대화가 길어져 앞부분을 자동으로 요약했습니다";
+  notice(m, "info", `${what}${size}. 그 앞의 내용은 요약으로만 남아 있습니다.`);
+  // The header's [ctx] drops now rather than at the next reply.
+  if (post !== null) m.ctxTokens = post;
+}
+
 function applyResult(m: ChatModel, obj: Json) {
   finishStreaming(m);
+  m.compacting = false;
   m.fileSeq++;
   const subtype = String(obj.subtype ?? "");
   const ok = subtype === "success" && obj.is_error !== true;
@@ -843,7 +870,13 @@ function applyResult(m: ChatModel, obj: Json) {
   settleTools(m, interrupted ? "중지되어 실행되지 않았습니다." : "결과 없이 차례가 끝났습니다.");
   m.interrupting = false;
   m.requesting = false;
-  m.pendingTurns = Math.max(0, m.pendingTurns - 1);
+  // The turn is over, and nothing else is known to run. Not "one fewer": a
+  // message sent while the turn ran may have been absorbed into it (Claude
+  // Code takes it in mid-turn, `queue-operation` reason `absorbed_mid_turn`,
+  // and prints nothing about it), so counting sends would stay one ahead and
+  // show "작업 중" for good. A queued message that runs as a turn of its own
+  // opens it with `system/init`, which raises the count again.
+  m.pendingTurns = 0;
   if (obj.session_id) m.sessionId = String(obj.session_id);
   const window = contextWindowOf(obj.modelUsage, m.ctxModel ?? m.model);
   if (window) m.ctxWindow = window;
@@ -889,6 +922,11 @@ export function applyLine(m: ChatModel, obj: Json) {
       } else if (obj.subtype === "status") {
         if (obj.permissionMode) m.permissionMode = String(obj.permissionMode);
         m.requesting = obj.status === "requesting";
+        // "compacting" while it summarizes; then `status: null` with
+        // `compact_result` ("success" or a failure).
+        if ("status" in obj || "compact_result" in obj) m.compacting = obj.status === "compacting";
+      } else if (obj.subtype === "compact_boundary") {
+        applyCompacted(m, obj.compact_metadata ?? {});
       } else if (obj.subtype === "api_retry") {
         notice(m, "info", `API 재시도 중 (${obj.attempt}/${obj.max_retries}${obj.error ? `, ${obj.error}` : ""})`);
       } else if (obj.subtype === "task_started" && obj.tool_use_id && (obj.subagent_type || obj.task_type === "local_agent")) {
@@ -1049,6 +1087,7 @@ export function noteClosed(m: ChatModel) {
   m.status = "exited";
   m.pendingTurns = 0;
   m.requesting = false;
+  m.compacting = false;
   m.interrupting = false;
   m.exitCode = null;
   notice(m, "info", "채팅을 닫았습니다. 다시 열면 같은 대화를 이어 갑니다.");
@@ -1070,6 +1109,7 @@ export function applyExit(m: ChatModel, code: string) {
   m.status = "exited";
   m.pendingTurns = 0;
   m.requesting = false;
+  m.compacting = false;
   const tail = m.stderrTail.slice(-5).join("\n");
   if (code && code !== "0") {
     notice(m, "error", `Claude 가 종료됐습니다 (종료 코드 ${code}).${tail ? "\n" + tail : ""}`);

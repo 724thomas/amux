@@ -19,6 +19,9 @@ interface Settings {
   showComposer: boolean;
   /** New workspaces and tabs open as a Claude chat instead of a terminal. */
   chatByDefault: boolean;
+  /** A chat's file change opens the files pop-out window by itself (or, when
+   *  it cannot open, the panel beside the conversation). Off: only ⧉ / 📂. */
+  autoFilesPanel: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -30,6 +33,7 @@ const DEFAULTS: Settings = {
   lastInputPos: { x: 8, y: 6 },
   showComposer: true,
   chatByDefault: false,
+  autoFilesPanel: true,
 };
 
 function load(): Settings {
@@ -98,6 +102,11 @@ export function setLastInputPos(x: number, y: number) {
 
 export function toggleChatByDefault() {
   settings.chatByDefault = !settings.chatByDefault;
+  save();
+}
+
+export function toggleAutoFilesPanel() {
+  settings.autoFilesPanel = !settings.autoFilesPanel;
   save();
 }
 
