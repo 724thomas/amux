@@ -26,6 +26,28 @@ Linux · macOS · Windows
 
 그 밖에 긴 출력을 읽는 중에도 화면이 튀지 않는 하단 입력창, pane 마다 마지막으로 보낸 명령을 붙여 두는 직전 명령 칩, 테마 38종이 있습니다.
 
+## 이렇게 씁니다
+
+아래 세 장면도 실제 화면입니다. Claude 가 일하는 구간은 6배속, 코드가 써지는 동안은 2배속으로 돌렸고(오른쪽 아래에 배속 표시), 터미널에서 Claude Code 가 켜지기를 기다린 20여 초는 잘라 냈습니다.
+
+### 채팅 한 번에 서브에이전트 셋, 파일 창엔 네 파일
+
+<img src="docs/media/demo-chat-subagents.gif" alt="대화 화면에서 보낸 한 문장에 Claude 가 서브에이전트 셋을 띄우고, 따로 띄운 파일 창에서 세 파일이 동시에 고쳐지는 amux" width="100%">
+
+<sub>대화 화면에 한 문장을 보내면 Claude 가 <code>__init__.py</code> 를 직접 쓰고, 나머지 세 파일은 haiku 서브에이전트 셋에게 한꺼번에 맡깁니다. 서브에이전트는 대화 옆 카드로 일하고, 따로 띄운 파일 창에는 네 파일이 나란히 열려 서브에이전트 셋이 맡은 세 파일이 동시에 고쳐집니다.</sub>
+
+### 터미널에서 시작해 채팅으로, 다시 터미널로
+
+<img src="docs/media/demo-cli-to-chat.gif" alt="터미널의 Claude Code 에 일을 맡긴 뒤 같은 세션을 대화 화면으로 바꿔 이어 가고 다시 터미널로 돌아오는 amux" width="100%">
+
+<sub>터미널의 Claude Code 에게 가격표의 월간/연간 토글을 맡기고, <code>Ctrl+Shift+M</code> 으로 같은 세션을 대화 화면으로 바꿔 배지 하나를 더 부탁한 뒤 다시 터미널로 돌아옵니다. 그동안 고쳐지는 <code>index.html</code> 과 <code>styles.css</code> 는 파일 창 한 칸에서 한 줄씩 보입니다.</sub>
+
+### 터미널 Claude 의 서브에이전트도 카드로
+
+<img src="docs/media/demo-cli-subagents.gif" alt="터미널의 Claude Code 가 띄운 서브에이전트 둘이 터미널 오른쪽 카드에서 각자 코드를 고치는 amux" width="100%">
+
+<sub>하단 입력창으로 보낸 한 문장에 터미널의 Claude Code 가 라우트마다 서브에이전트를 하나씩 띄웁니다. 파일 창 없이도 터미널 오른쪽 카드에 둘이 고치는 코드가 따로 쌓이고, 둘 다 끝나면 Claude 가 테스트 11개를 한 번 돌려 결과를 정리합니다.</sub>
+
 ## 둘러보기
 
 <img src="docs/media/overview.png" alt="한 탭에서 세 에이전트와 API 서버가 함께 도는 amux 화면" width="100%">
