@@ -296,6 +296,21 @@ export const chatStart = (pane: PaneId, opts: ChatStartOptions = {}) =>
 export const chatNamedSession = (pane: PaneId, name: string) =>
   invoke<string | null>("chat_named_session", { pane, name });
 
+/** GitHub `main` against the commit this build came from (src-tauri/src/update.rs). */
+export interface UpdateInfo {
+  latest_commit: string;
+  latest_date: string | null;
+  latest_version: string | null;
+  /** Commits on `main` this build lacks; null when the build's commit is not on GitHub. */
+  new_commits: number | null;
+  /** Commits in this build that `main` lacks. */
+  local_only: number | null;
+  /** Newest of the new commits' titles, newest first. */
+  titles: string[];
+}
+
+export const updateCheck = (commit: string | null) => invoke<UpdateInfo>("update_check", { commit });
+
 export const chatWrite = (pane: PaneId, gen: number, line: string) =>
   invoke<void>("chat_write", { pane, gen, line });
 

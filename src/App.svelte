@@ -7,6 +7,8 @@
   import Dashboard from "./lib/Dashboard.svelte";
   import CloseConfirm from "./lib/CloseConfirm.svelte";
   import HistorySearch from "./lib/HistorySearch.svelte";
+  import UpdateNotice from "./lib/UpdateNotice.svelte";
+  import { checkForUpdate } from "./lib/update.svelte";
   import {
     app,
     initState,
@@ -115,6 +117,8 @@
 
   onMount(() => {
     void initState();
+    // Newer amux on GitHub? Once per launch, for the empty start screen.
+    checkForUpdate();
     // Closing the window (its ×, Alt+F4) kills every terminal, so it asks
     // first, same as Ctrl+W. While this listener exists Tauri holds the close
     // and leaves the decision here; `destroy()` is how a confirmed one goes
@@ -214,11 +218,14 @@
     ondblclick={() => setSidebarWidth(230)}
   ></div>
   <main class="main">
-    <!-- 지난 세션 복구 카드. 앱이 갑자기 꺼져도 워크스페이스·탭 이름과 분할
-         모양은 디스크에 남아 있으므로, 빈 화면 대신 "한 번에 되살리기"를
-         먼저 제안한다. -->
-    {#if offerRestore && restoreOffer.summary}
+    <!-- 빈 시작 화면: 지난 세션 복구 카드(있을 때)와 그 아래 버전 상자.
+         복구 카드 - 앱이 갑자기 꺼져도 워크스페이스·탭 이름과 분할 모양은
+         디스크에 남아 있으므로, 빈 화면 대신 "한 번에 되살리기"를 먼저
+         제안한다. 버전 상자 - 이 빌드와 GitHub main 의 최신 커밋을 비교해
+         보여 준다(UpdateNotice.svelte). -->
+    {#if !(snapshot?.workspaces.length ?? 0)}
       <div class="restore">
+        {#if offerRestore && restoreOffer.summary}
         <div class="restore-card">
           <h2>지난 세션이 남아 있습니다</h2>
           <p class="restore-counts">
@@ -273,6 +280,8 @@
             나중에 눌러도 Ctrl+Shift+P (명령 팔레트)에서 다시 복구할 수 있습니다.
           </p>
         </div>
+        {/if}
+        <UpdateNotice />
       </div>
     {/if}
     <!-- Every workspace AND every tab stays mounted so its terminals keep
@@ -413,14 +422,18 @@
     display: none;
   }
 
-  /* 지난 세션 복구 카드 — 워크스페이스가 하나도 없을 때만 빈 화면 가운데에 뜬다. */
+  /* 지난 세션 복구 카드 — 워크스페이스가 하나도 없을 때만 빈 화면 가운데에 뜬다.
+     그 아래에 버전 상자(UpdateNotice). */
   .restore {
     position: absolute;
     inset: 0;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 14px;
     padding: 24px;
+    overflow-y: auto;
   }
   .restore-card {
     width: min(520px, 100%);

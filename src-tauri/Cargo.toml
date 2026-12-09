@@ -27,3 +27,6 @@ tauri-plugin-clipboard-manager = "2.3.2"
 # the same version amux-core runs the panes with.
 portable-pty = "0.9.0"
 uuid = { workspace = true }
+# The update check on the start screen (update.rs); the same client and TLS
+# setup amux-core's usage poller already builds in.
+ureq = { version = "3.4", features = ["platform-verifier"] }

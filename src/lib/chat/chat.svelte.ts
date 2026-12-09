@@ -24,7 +24,7 @@ import {
   type PaneId,
   type SubEntry,
 } from "../ipc";
-import { app, paneInfo, recordCommand, tabOfPane } from "../state.svelte";
+import { app, paneInfo, recordCommand, restoreOffer, tabOfPane } from "../state.svelte";
 import { subs } from "./subagentColumn.svelte.js";
 import { lastTermOf } from "./subagentLinks.svelte";
 import { running } from "./subagents";
@@ -77,7 +77,8 @@ export interface ChatSession {
    *  chat picked up a terminal Claude's session (null: none). */
   history: ChatHistory | null;
   /** The effort the person picked here, given to every (re)start as
-   *  `--effort` so a restart keeps it. null: Claude's own setting. */
+   *  `--effort` so a restart keeps it. Starts at START_EFFORT. null:
+   *  Claude's own setting. */
   effortPick: string | null;
   /** A new conversation not yet begun in Claude Code's own UI: its first
    *  message names it there first (see `nameBeforeFirst`). */
@@ -95,6 +96,13 @@ export interface ChatHistory {
   error: string | null;
 }
 
+/** Every chat starts at max effort (the person's choice, 2026-12-08). As a
+ *  start flag, not CLAUDE_CODE_EFFORT_LEVEL: that variable pins it for the
+ *  whole session and the effort menu's live changes would do nothing; with
+ *  the flag they still apply. `max` itself is a start flag only, Claude
+ *  ignores it as a setting (claude 2.1.339, target/perf/effort-probe.py). */
+const START_EFFORT = "max";
+
 function newSession(model: ChatModel = createModel()): ChatSession {
   return {
     open: true,
@@ -107,7 +115,7 @@ function newSession(model: ChatModel = createModel()): ChatSession {
     tookOver: false,
     closedAt: 0,
     history: null,
-    effortPick: null,
+    effortPick: START_EFFORT,
     nameFirst: false,
   };
 }
@@ -214,6 +222,11 @@ export async function adoptChat(pane: PaneId) {
       if (session) takeOver(pane, session, false);
       else chats.byPane[pane] = newSession();
       chats.byPane[pane].open = true;
+      // The restore card's effort is for every Claude pane it brings back. The
+      // engine puts it on the `claude --resume` line it types into terminal
+      // panes, but skips chat panes (they come back here), so a chat pane
+      // takes the card's pick here. null ("설정 그대로"): the chat's default.
+      if (restoreOffer.effort) chats.byPane[pane].effortPick = restoreOffer.effort;
       await startProcess(pane, session);
       return;
     }
@@ -447,7 +460,7 @@ function takeOver(pane: PaneId, session: string, ended: boolean) {
   model.sessionId = session;
   chats.byPane[pane] = {
     ...newSession(model),
-    effortPick: old?.effortPick ?? null,
+    effortPick: old?.effortPick ?? START_EFFORT,
     draft: old?.draft ?? "",
     panel: old?.panel ?? "auto",
     closedAt: old?.closedAt ?? 0,

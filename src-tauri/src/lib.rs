@@ -9,6 +9,7 @@ mod handoff;
 mod named;
 mod popout;
 mod subagents;
+mod update;
 mod workdir;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -70,6 +71,7 @@ pub fn run() {
             chat::chat_stop,
             chat::chat_running,
             named::chat_named_session,
+            update::update_check,
             workdir::work_root,
             workdir::work_list,
             workdir::work_status,
