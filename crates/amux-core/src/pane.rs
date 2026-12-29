@@ -14,6 +14,7 @@ use amux_protocol::{env_keys, PaneId, PaneMeta, PaneNotification, PaneStatus, Ta
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
+use crate::accounts::Env;
 use crate::osc::{OscDetector, OscEvent};
 use crate::term_state::TermState;
 
@@ -77,6 +78,13 @@ pub struct Pane {
     /// `PaneMeta`: the metadata sweeper rebuilds that struct wholesale from
     /// /proc every second and would wipe it.
     pub claude_session: Mutex<Option<String>>,
+    /// The added Claude account this pane runs Claude on (`crate::accounts`),
+    /// `None` for the person's own login.
+    pub claude_account: Mutex<Option<String>>,
+    /// The account the pane's *shell* has in its environment. It differs from
+    /// `claude_account` when the pane changed accounts while some program ran
+    /// at the shell, until amux types there again (`Engine::type_claude`).
+    pub shell_account: Mutex<Option<String>>,
     /// A structured Claude chat (a `claude -p` stream-json child the app
     /// layer runs) has taken over this pane's view. Its shell stays idle, so
     /// the status sweeper must treat the chat as the running app: otherwise
@@ -119,6 +127,7 @@ impl Pane {
         cols: u16,
         rows: u16,
         cwd: Option<std::path::PathBuf>,
+        account: Option<(String, Env)>,
         on_exit: impl FnOnce() + Send + 'static,
         on_osc: impl Fn(OscEvent) + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
@@ -153,6 +162,13 @@ impl Pane {
         cmd.env(env_keys::PANE_ID, id.to_string());
         cmd.env(env_keys::WORKSPACE_ID, workspace.to_string());
         cmd.env(env_keys::SOCKET, amux_protocol::default_socket_name());
+        let (account, env) = account.unzip();
+        for (key, value) in env.into_iter().flatten() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            }
+        }
         let cwd = cwd
             .or_else(|| std::env::var_os("HOME").map(Into::into))
             .or_else(|| std::env::var_os("USERPROFILE").map(Into::into))
@@ -189,6 +205,8 @@ impl Pane {
             turn_active: std::sync::atomic::AtomicBool::new(false),
             last_done_at: Mutex::new(None),
             claude_session: Mutex::new(None),
+            claude_account: Mutex::new(account.clone()),
+            shell_account: Mutex::new(account),
             chat: AtomicBool::new(false),
             exit_seen: AtomicBool::new(false),
             ended_mid_turn: AtomicBool::new(false),
@@ -407,6 +425,7 @@ mod tests {
             80,
             24,
             None,
+            None,
             || {},
             |_| {},
         )
@@ -446,6 +465,7 @@ mod tests {
             TabId::new(),
             80,
             24,
+            None,
             None,
             || {},
             |_| {},

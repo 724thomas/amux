@@ -3,9 +3,15 @@
   // picker. A native <select> opens a list drawn by GTK under WebKitGTK, which
   // ignores the app's colors (a white list with the theme's light text on it),
   // so the chat header uses this instead.
+  import Dot from "../Dot.svelte";
+
   interface Option {
     value: string;
     label: string;
+    /** Dimmed, after the label; in the list only. */
+    hint?: string;
+    /** The colour of a dot before the label. */
+    dot?: string;
   }
 
   let {
@@ -14,6 +20,7 @@
     placeholder = "",
     disabled = false,
     title = "",
+    onopen,
     onchange,
   }: {
     value: string;
@@ -22,6 +29,7 @@
     placeholder?: string;
     disabled?: boolean;
     title?: string;
+    onopen?: () => void;
     onchange: (value: string) => void;
   } = $props();
 
@@ -67,8 +75,12 @@
     aria-haspopup="listbox"
     aria-expanded={open}
     onmousedown={(e) => e.preventDefault()}
-    onclick={() => (open = !open)}
+    onclick={() => {
+      open = !open;
+      if (open) onopen?.();
+    }}
   >
+    {#if current?.dot}<Dot color={current.dot} />{/if}
     <span class="dd-label">{current?.label ?? (value || placeholder)}</span>
     <span class="dd-caret">▾</span>
   </button>
@@ -80,7 +92,10 @@
           aria-selected={o.value === value}
           class:selected={o.value === value}
           onmousedown={(e) => e.preventDefault()}
-          onclick={() => choose(o.value)}>{o.label}</button
+          onclick={() => choose(o.value)}
+          >{#if o.dot}<span class="dd-dot"><Dot color={o.dot} /></span>{/if}{o.label}{#if o.hint}<span class="dd-hint"
+              >{o.hint}</span
+            >{/if}</button
         >
       {/each}
     </div>
@@ -157,5 +172,14 @@
   .dd-menu button.selected {
     color: var(--accent);
     font-weight: 700;
+  }
+  .dd-dot {
+    margin-right: 0.55em;
+  }
+  .dd-hint {
+    margin-left: 0.8em;
+    font-weight: 400;
+    font-size: 0.9em;
+    color: var(--muted);
   }
 </style>

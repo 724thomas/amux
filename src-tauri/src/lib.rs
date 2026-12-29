@@ -3,6 +3,7 @@ use std::sync::Arc;
 use amux_core::{Engine, EngineEvent};
 use tauri::{Emitter, Manager};
 
+mod accounts;
 mod chat;
 mod commands;
 mod handoff;
@@ -20,8 +21,11 @@ pub fn run() {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // Before any thread runs: it may change this process's environment.
+    amux_core::accounts::drop_inherited_account();
 
     let engine: Arc<Engine> = Engine::new();
+    accounts::load_default(&engine);
     // Read the previous session BEFORE anything can touch the file, and hold it
     // in memory: the autosave below starts writing as soon as the user opens a
     // workspace, and the restore offer has to survive that.
@@ -88,6 +92,17 @@ pub fn run() {
             subagents::subagents_list,
             subagents::subagent_read,
             subagents::session_prompts,
+            accounts::accounts_state,
+            accounts::accounts_check,
+            accounts::accounts_usage,
+            accounts::accounts_add,
+            accounts::accounts_rename,
+            accounts::accounts_set_color,
+            accounts::accounts_set_default,
+            accounts::accounts_login,
+            accounts::accounts_remove,
+            accounts::chat_account,
+            accounts::term_account,
         ])
         .setup(move |app| {
             engine.start_meta_sweeper();
@@ -101,6 +116,9 @@ pub fn run() {
             // all sessions show the same current numbers instead of whatever
             // each one saw on its own last reply.
             amux_core::usage::start_poller();
+            // The same for the Claude accounts the person added, each into a
+            // file of its own.
+            accounts::start_usage_poller();
             // Launch with zero workspaces — the user opens the first one via
             // "+ 새 워크스페이스" (which prompts for a title), or restores the
             // previous session in one click from the card the frontend shows

@@ -64,3 +64,10 @@ export function limitsShown(usage: ClaudeUsage | null, nowSec: number): LimitSho
   }
   return out;
 }
+
+/** "5시간 12%, 주간 35%", for a list of accounts; "" when nothing is known. */
+export function limitsText(usage: ClaudeUsage | null, nowSec: number): string {
+  return limitsShown(usage, nowSec)
+    .map((l) => `${l.label} ${l.pct}%`)
+    .join(", ");
+}

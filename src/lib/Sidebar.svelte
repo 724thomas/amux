@@ -43,7 +43,9 @@
     toggleAutoFilesPanel,
   } from "./settings.svelte";
   import { THEMES, themeById } from "./themes";
+  import { accountColor, accountName, accounts, severalAccounts } from "./accounts.svelte";
   import { openChatInNewTab } from "./chat/chat.svelte";
+  import Dot from "./Dot.svelte";
   import { paneOfWorkspace } from "./state.svelte";
   import { normPath } from "./chat/paths";
 
@@ -128,6 +130,12 @@
   function tabDetail(tab: TabInfo): { branch: string | null; cwd: string | null } {
     const pane = paneInfo(tab.active_pane ?? tabPanes(tab)[0] ?? "");
     return { branch: pane?.meta.git_branch ?? null, cwd: pane?.meta.cwd ?? null };
+  }
+
+  /// The Claude accounts of a tab, each once: a dot before its name, and more
+  /// than one where the panes of a split are on different ones.
+  function tabAccounts(tab: TabInfo) {
+    return [...new Set(tabPanes(tab).map((pane) => paneInfo(pane)?.claude_account ?? null))];
   }
 
   function wsPorts(ws: WorkspaceInfo): number[] {
@@ -299,6 +307,12 @@
                   {@render renameInput()}
                 {:else}
                   <span class="pane-name">
+                    {#if severalAccounts()}
+                      {@const on = tabAccounts(tab)}
+                      <span class="tab-accounts" title="Claude 계정: {on.map(accountName).join(', ')}">
+                        {#each on as account (account)}<Dot color={accountColor(account)} />{/each}
+                      </span>
+                    {/if}
                     {tab.name}
                     <!-- A split tab holds more than one terminal; say how many
                          so the single status chip isn't read as the whole story. -->
@@ -512,6 +526,23 @@
             <span class="knob"></span>
           </button>
         </div>
+
+        <!-- Claude 계정: 여러 계정을 등록해 두고 칸마다 골라 쓴다. -->
+        {#if accounts.supported}
+          <div
+            class="settings-row toggle-control"
+            title="Claude 계정을 여러 개 등록해 두고 칸마다 다른 계정을 쓸 수 있습니다. 등록하면 채팅 머리줄과 터미널 위 도구 막대에 계정 메뉴가 생깁니다."
+          >
+            <span class="font-label">Claude 계정</span>
+            <button
+              class="accounts-btn"
+              onclick={() => {
+                settingsOpen = false;
+                accounts.dialog = true;
+              }}>{accounts.accounts.length}개, 관리…</button
+            >
+          </div>
+        {/if}
       </div>
     {/if}
     <button
@@ -519,7 +550,7 @@
       class:open={settingsOpen}
       aria-expanded={settingsOpen}
       aria-label="설정"
-      title="설정 (테마, 글꼴 크기, 직전 명령 표시, 하단 입력창, 기본 채팅 모드, 파일 수정 팝업)"
+      title="설정 (테마, 글꼴 크기, 직전 명령 표시, 하단 입력창, 기본 채팅 모드, 파일 수정 팝업, Claude 계정)"
       onclick={() => {
         settingsOpen = !settingsOpen;
         themeMenuOpen = false;
@@ -733,10 +764,23 @@
     border-left-color: var(--accent);
   }
   .pane-name {
+    position: relative;
     font-size: 0.8rem;
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+  /* In the margin left of the name, so the names stay in one column with the
+     line below them. The padding is there to be hovered. */
+  .tab-accounts {
+    position: absolute;
+    right: 100%;
+    display: flex;
+    padding: 5px 6px 5px 4px;
+  }
+  /* The margin holds two side by side only if they overlap a little. */
+  .tab-accounts > :global(.dot + .dot) {
+    margin-left: -2px;
   }
   .badge {
     width: 7px;
@@ -931,6 +975,17 @@
     border-radius: 4px;
     cursor: pointer;
   }
+  .accounts-btn {
+    margin-left: auto;
+    padding: 3px 8px;
+    font-size: 0.75rem;
+    color: var(--text);
+    background: var(--surface-3);
+    border: 1px solid var(--border-2);
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .accounts-btn:hover,
   .theme-btn:hover {
     background: var(--border-2);
   }

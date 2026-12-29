@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use amux_core::accounts::{main_config_file, Store};
 use amux_core::term_state::TermState;
 use amux_core::Engine;
 use amux_protocol::{env_keys, PaneId};
@@ -37,6 +38,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::Value;
 use tauri::State;
 
+use crate::accounts::{self, Launch};
 use crate::chat::{chat_cwd, find_claude, SESSION_IDENTITY_ENV};
 use crate::subagents::{claude_home, find_project};
 
@@ -66,12 +68,19 @@ pub async fn chat_named_session(
     let (Some(home), Some(claude)) = (claude_home(), find_claude()) else {
         return Ok(None);
     };
-    if !trusted(&read_json(&config_file(&home)), &cwd) {
+    let account = engine.pane(pane).map_err(|e| e.to_string())?.claude_account.lock().clone();
+    // Also brings the account's settings file up to what the person trusted.
+    let launch = accounts::launch(account.as_deref(), None, Some(&cwd), &claude)?;
+    let config = match &account {
+        Some(id) => Store::open().map(|s| s.config_file(id)),
+        None => main_config_file(),
+    };
+    if !config.is_some_and(|file| trusted(&read_json(&file), &cwd)) {
         tracing::info!("named chat: {} is not a trusted folder; starting the chat unnamed in the list", cwd.display());
         return Ok(None);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let found = start_named(&claude, &cwd, &home, &name);
+        let found = start_named(&claude, &cwd, &home, &name, launch);
         if found.is_none() {
             tracing::info!("named chat: no named conversation for {}; the chat starts its own", cwd.display());
         }
@@ -86,15 +95,6 @@ pub async fn chat_named_session(
 fn clean_name(name: &str) -> String {
     let one_line: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     one_line.trim().chars().take(120).collect()
-}
-
-/// Claude Code's settings file: `$CLAUDE_CONFIG_DIR/.claude.json`, else
-/// `~/.claude.json` (next to `~/.claude`, not in it).
-fn config_file(home: &Path) -> PathBuf {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join(".claude.json"),
-        None => home.parent().map(|p| p.join(".claude.json")).unwrap_or_else(|| home.join(".claude.json")),
-    }
 }
 
 fn read_json(path: &Path) -> Value {
@@ -125,13 +125,23 @@ fn after_mark(screen: &str) -> impl Iterator<Item = &str> {
     screen.lines().filter_map(|l| l.split_once('\u{276f}').map(|(_, rest)| rest.trim_start()))
 }
 
+/// The mark alone on its line between two full rules: the composer without a
+/// placeholder. Claude Code draws it so for an account that has not fetched
+/// its feature flags yet (seen on 2.1.358, 2026-12-29), which is what an
+/// account just added to amux is. No dialog has an empty line at its cursor.
+fn bare_composer(screen: &str) -> bool {
+    let rule = |l: &str| l.trim().chars().count() >= 20 && l.trim().chars().all(|c| c == '\u{2500}');
+    let lines: Vec<&str> = screen.lines().collect();
+    lines.windows(3).any(|w| rule(w[0]) && w[1].trim() == "\u{276f}" && rule(w[2]))
+}
+
 /// The composer is up and empty: its placeholder (`Try "…"`) shows on the
-/// prompt mark's line. The mark alone is not enough, the numbered dialogs use
-/// it as their cursor, so a mark on a numbered choice (`❯ 1. Yes`) anywhere
-/// on the screen means a dialog is up. `Err` when the trust prompt is up
-/// (only a way to give up early: without the placeholder nothing is typed
-/// anyway). Not just "trust": the welcome box shows the folder's path, which
-/// may contain it.
+/// prompt mark's line, or nothing does (`bare_composer`). The mark alone is
+/// not enough, the numbered dialogs use it as their cursor, so a mark on a
+/// numbered choice (`❯ 1. Yes`) anywhere on the screen means a dialog is up.
+/// `Err` when the trust prompt is up (only a way to give up early: nothing is
+/// typed there anyway). Not just "trust": the welcome box shows the folder's
+/// path, which may contain it.
 fn prompt_ready(screen: &str) -> Result<bool, ()> {
     let lower = screen.to_lowercase();
     if ["do you trust", "trust the files", "trust this folder"].iter().any(|t| lower.contains(t)) {
@@ -144,7 +154,7 @@ fn prompt_ready(screen: &str) -> Result<bool, ()> {
     if after_mark(screen).any(numbered) {
         return Ok(false);
     }
-    Ok(after_mark(screen).any(|rest| rest.contains("Try \"")))
+    Ok(after_mark(screen).any(|rest| rest.contains("Try \"")) || bare_composer(screen))
 }
 
 /// The composer shows the typed command.
@@ -153,7 +163,7 @@ fn echoed(screen: &str) -> bool {
 }
 
 /// The transcript of `session`, if Claude Code wrote one.
-fn transcript(home: &Path, session: &str) -> Option<PathBuf> {
+pub(crate) fn transcript(home: &Path, session: &str) -> Option<PathBuf> {
     find_project(home, session)
         .map(|dir| dir.join(format!("{session}.jsonl")))
         .filter(|f| f.is_file())
@@ -202,16 +212,23 @@ fn send(writer: &Writer, bytes: &[u8]) {
     }
 }
 
-fn start_named(claude: &Path, cwd: &Path, home: &Path, name: &str) -> Option<String> {
+fn start_named(claude: &Path, cwd: &Path, home: &Path, name: &str, launch: Launch) -> Option<String> {
     let session = uuid::Uuid::new_v4().to_string();
     let pty = native_pty_system()
         .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
         .ok()?;
     let mut cmd = CommandBuilder::new(claude);
     cmd.args(["--session-id", session.as_str()]);
+    cmd.args(launch.args);
     cmd.cwd(cwd);
     for key in SESSION_IDENTITY_ENV {
         cmd.env_remove(key);
+    }
+    for (key, value) in launch.env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        }
     }
     // The person's hooks load here too: keep them off every pane (this is not
     // a pane's Claude) and off the live amux.
@@ -349,6 +366,22 @@ mod tests {
         assert_eq!(prompt_ready("Do you trust the files in this folder? \u{276f} 1. Yes"), Err(()));
         // A folder named after trust is just a folder.
         assert_eq!(prompt_ready("~/work/trustzone\n\u{276f} Try \"x\""), Ok(true));
+    }
+
+    #[test]
+    fn a_composer_without_a_placeholder_is_ready_too() {
+        let rule = "\u{2500}".repeat(120);
+        let composer = format!("{rule}\n\u{276f}\u{a0}\n{rule}\n  auto mode on");
+        assert_eq!(prompt_ready(&composer), Ok(true));
+        let term = TermState::new(120, 40);
+        let _ = term.advance(composer.replace('\n', "\r\n").as_bytes());
+        assert_eq!(prompt_ready(&term.read_screen()), Ok(true));
+        // Something typed, a choice under the mark, or no rules around it.
+        assert_eq!(prompt_ready(&format!("{rule}\n\u{276f} draft\n{rule}")), Ok(false));
+        assert_eq!(prompt_ready(&format!("{rule}\n\u{276f} Resume\n  Start over\n{rule}")), Ok(false));
+        assert_eq!(prompt_ready("\u{276f}\n"), Ok(false));
+        // A numbered dialog above it still wins.
+        assert_eq!(prompt_ready(&format!("\u{276f} 1. Yes\n{composer}")), Ok(false));
     }
 
     #[test]

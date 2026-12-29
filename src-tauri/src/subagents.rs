@@ -129,6 +129,20 @@ pub(crate) fn proc_start(pid: u32) -> Option<String> {
     }
 }
 
+/// The process that started `pid`. Only asked for where accounts work, which is
+/// not on Windows.
+pub(crate) fn parent_of(pid: u32) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        proc_stat(pid).map(|(parent, _)| parent)
+    }
+}
+
 /// `pid` is `ancestor` itself or runs somewhere under it.
 #[cfg(windows)]
 fn is_descendant(pid: u32, ancestor: u32) -> bool {

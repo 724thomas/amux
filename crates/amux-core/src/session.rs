@@ -95,6 +95,11 @@ pub enum SavedLayout {
         /// written before this field existed, hence `serde(default)`.
         #[serde(default)]
         claude_session: Option<String>,
+        /// The added Claude account the pane was on (`crate::accounts`); left
+        /// out for the person's own login. A restore goes back to it, or to
+        /// the own login when the account has been removed since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_account: Option<String>,
         /// The pane showed the Claude chat (not its terminal). A restore opens
         /// the chat again, on `claude_session` when there is one, instead of
         /// typing `claude --resume` at the shell. Absent on older files.
@@ -392,6 +397,16 @@ pub fn arm_and_check(armed: &mut bool, snapshot: &SavedSession) -> bool {
 mod tests {
     use super::*;
 
+    fn leaf(cwd: Option<&str>) -> SavedLayout {
+        SavedLayout::Leaf {
+            cwd: cwd.map(str::to_owned),
+            claude_session: None,
+            claude_account: None,
+            chat: false,
+            done: false,
+        }
+    }
+
     fn session_with(workspaces: usize) -> SavedSession {
         SavedSession {
             version: FORMAT_VERSION,
@@ -401,7 +416,7 @@ mod tests {
                     name: format!("ws {i}"),
                     tabs: vec![SavedTab {
                         name: "탭 1".into(),
-                        layout: SavedLayout::Leaf { cwd: None, claude_session: None, chat: false, done: false },
+                        layout: leaf(None),
                         active_pane: 0,
                     }],
                     active_tab: 0,
@@ -434,12 +449,12 @@ mod tests {
         session.workspaces[0].tabs[0].layout = SavedLayout::Split {
             axis: SplitAxis::Horizontal,
             ratio: 0.5,
-            first: Box::new(SavedLayout::Leaf { cwd: Some("/a".into()), claude_session: None, chat: false, done: false }),
+            first: Box::new(leaf(Some("/a"))),
             second: Box::new(SavedLayout::Split {
                 axis: SplitAxis::Vertical,
                 ratio: 0.3,
-                first: Box::new(SavedLayout::Leaf { cwd: None, claude_session: None, chat: false, done: false }),
-                second: Box::new(SavedLayout::Leaf { cwd: None, claude_session: None, chat: false, done: false }),
+                first: Box::new(leaf(None)),
+                second: Box::new(leaf(None)),
             }),
         };
         let summary = session.summary();

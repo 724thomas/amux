@@ -10,6 +10,8 @@
 // requests) and feeds every line received into reducer.ts.
 import { listen } from "@tauri-apps/api/event";
 import {
+  accountsCheck,
+  chatAccount,
   chatHandback,
   chatNamedSession,
   chatRunning,
@@ -17,14 +19,17 @@ import {
   chatStop,
   chatWrite,
   sessionHistory,
+  termAccount,
   termClaudeEnd,
   termClaudeLink,
+  type AccountId,
   type ChatEventPayload,
   type ClaudeLink,
   type PaneId,
   type SubEntry,
 } from "../ipc";
-import { app, paneInfo, recordCommand, restoreOffer, tabOfPane } from "../state.svelte";
+import { accountName, accountOf, agreedToMove, loadAccounts, takeAccounts } from "../accounts.svelte";
+import { app, askClose, paneInfo, recordCommand, restoreOffer, tabOfPane } from "../state.svelte";
 import { subs } from "./subagentColumn.svelte.js";
 import { lastTermOf } from "./subagentLinks.svelte";
 import { running } from "./subagents";
@@ -39,6 +44,7 @@ import {
   noteClosed,
   noteContext,
   noteControlSent,
+  noteOtherAccount,
   noteSendFailed,
   noteUserSent,
   pushNotice,
@@ -232,6 +238,7 @@ export async function adoptChat(pane: PaneId) {
     }
     const model = createModel();
     model.status = "idle";
+    model.account = paneInfo(pane)?.claude_account ?? null;
     chats.byPane[pane] = { ...newSession(model), gen };
     pushNotice(
       chats.byPane[pane].model,
@@ -322,7 +329,13 @@ function nameBeforeFirst(pane: PaneId, s: ChatSession): Promise<void> {
   return run;
 }
 
-function startProcess(pane: PaneId, resume: string | null): Promise<void> {
+/** `account` is the one the pane is on, which `chat_start` reads itself; it is
+ *  given only when the snapshot does not know it yet (just switched). */
+function startProcess(
+  pane: PaneId,
+  resume: string | null,
+  account: AccountId = paneInfo(pane)?.claude_account ?? null,
+): Promise<void> {
   const pending = starting.get(pane);
   if (pending) return pending;
   const s = chats.byPane[pane];
@@ -330,6 +343,7 @@ function startProcess(pane: PaneId, resume: string | null): Promise<void> {
   const run = (async () => {
     s.gen = null;
     s.model.status = "starting";
+    s.model.account = account;
     s.model.exitCode = null;
     early.set(pane, []);
     try {
@@ -365,7 +379,10 @@ function startProcess(pane: PaneId, resume: string | null): Promise<void> {
     } catch (e) {
       early.delete(pane);
       s.model.status = "exited";
-      pushNotice(s.model, "error", `채팅을 시작하지 못했습니다: ${e}`);
+      // `OTHER_ACCOUNT` in src-tauri/src/accounts.rs.
+      const other = String(e).match(/^other-account:(.*)$/);
+      if (other) noteOtherAccount(s.model, other[1]);
+      else pushNotice(s.model, "error", `채팅을 시작하지 못했습니다: ${e}`);
     }
   })();
   starting.set(pane, run);
@@ -373,8 +390,26 @@ function startProcess(pane: PaneId, resume: string | null): Promise<void> {
   return run;
 }
 
-/** Panes whose terminal conversation is being handed to the chat. */
+/** Panes whose terminal conversation is being handed to the chat, or that are
+ *  changing accounts. */
 const handing = new Set<PaneId>();
+
+/** Subagents of `session` still work in `pane`. One sent off in the background
+ *  does while the main conversation waits for input, and ending its Claude
+ *  would end it too. */
+function agentsBusy(pane: PaneId, session: string | null): boolean {
+  const col = subs.byPane[pane];
+  return session !== null && col?.session === session && col.agents.some(running);
+}
+
+/** Why the Claude in `pane`'s terminal must not be ended now; null: it may. */
+function termBusy(pane: PaneId, link: ClaudeLink): string | null {
+  const status = paneInfo(pane)?.status;
+  if (link.status !== "idle" || status === "processing" || status === "waiting") {
+    return "터미널의 Claude 가 일하는 중이라";
+  }
+  return agentsBusy(pane, link.session) ? "터미널의 Claude 가 맡긴 서브에이전트가 아직 일하는 중이라" : null;
+}
 
 /** Show the chat in `pane`, starting Claude if it isn't running. The pane's
  *  conversation goes on in it, the same session:
@@ -398,24 +433,9 @@ export async function openChat(pane: PaneId) {
       link = null; // an older backend
     }
     if (link) {
-      const status = paneInfo(pane)?.status;
-      if (link.status !== "idle" || status === "processing" || status === "waiting") {
-        notePane(
-          pane,
-          "터미널의 Claude 가 일하는 중이라 채팅으로 넘기지 않았습니다. 끝난 뒤 다시 눌러 주세요.",
-          "error",
-        );
-        return;
-      }
-      // A subagent it sent off in the background may still be working while
-      // the main conversation waits for input: ending Claude would end it too.
-      const col = subs.byPane[pane];
-      if (col?.session === link.session && col.agents.some(running)) {
-        notePane(
-          pane,
-          "터미널의 Claude 가 맡긴 서브에이전트가 아직 일하는 중이라 채팅으로 넘기지 않았습니다. 끝난 뒤 다시 눌러 주세요.",
-          "error",
-        );
+      const why = termBusy(pane, link);
+      if (why) {
+        notePane(pane, `${why} 채팅으로 넘기지 않았습니다. 끝난 뒤 다시 눌러 주세요.`, "error");
         return;
       }
       notePane(pane, "터미널의 Claude 대화를 채팅으로 넘겨받는 중…", "info", 15000);
@@ -551,6 +571,96 @@ export async function newConversation(pane: PaneId) {
   s.history = null;
   s.tookOver = false;
   await startProcess(pane, null);
+}
+
+/** Why `pane`'s Claude cannot change accounts now; null when it can. The
+ *  account is fixed when a Claude starts, so changing it ends the running one,
+ *  and that must not cut anything off. */
+function chatBusy(pane: PaneId, m: ChatModel): string | null {
+  if (m.status === "starting") return "Claude 를 시작하는 중이라";
+  if (m.status !== "exited" && (m.status !== "idle" || m.pendingTurns > 0)) return "Claude 가 일하는 중이라";
+  return agentsBusy(pane, m.sessionId) ? "Claude 가 맡긴 서브에이전트가 아직 일하는 중이라" : null;
+}
+
+/** The conversation goes to another account from now on, the files Claude read
+ *  along with it. Asked once for each pair of accounts, as Claude Code does in
+ *  its own UI. */
+async function agreeToMove(from: AccountId, to: AccountId): Promise<boolean> {
+  // Somebody else may have been signed in there from a terminal: an earlier yes
+  // was not about them, and the question has to name them.
+  await loadAccounts();
+  if (agreedToMove(from, to)) return true;
+  await accountsCheck(to).then(takeAccounts, () => {});
+  const email = accountOf(to)?.login?.email;
+  return askClose(
+    `이 대화를 '${accountName(to)}' 계정으로 이어 갈까요?`,
+    `지금까지 나눈 대화와 Claude 가 읽은 파일 내용이 ${email ? `${email} ` : "그 "}계정으로 보내집니다. ` +
+      `확인하면 다음부터 '${accountName(from)}' → '${accountName(to)}' 전환은 다시 묻지 않습니다.`,
+  );
+}
+
+/** Put `pane` on another Claude account (null: the person's own login), its
+ *  conversation going on there: the chat's when the chat is on screen, else
+ *  the terminal's. Only this pane changes. `then` is sent to the chat once it
+ *  runs again. */
+export async function switchAccount(pane: PaneId, to: AccountId, then?: string) {
+  const from = paneInfo(pane)?.claude_account ?? null;
+  if (to === from || handing.has(pane)) return;
+  const look = async () => {
+    const s = chats.byPane[pane];
+    const m = s?.open ? s.model : null;
+    const link = m ? null : await termClaudeLink(pane);
+    return {
+      chat: m !== null,
+      session: m ? m.sessionId : (link?.session ?? null),
+      busy: m ? chatBusy(pane, m) : link && termBusy(pane, link),
+    };
+  };
+  handing.add(pane);
+  try {
+    let now = await look();
+    if (!now.busy && now.session) {
+      if (!(await agreeToMove(from, to))) return;
+      // A background task that ended may have set it to work while the question
+      // stood there.
+      now = await look();
+    }
+    if (now.busy) {
+      notePane(pane, `${now.busy} 계정을 바꾸지 않았습니다. 끝난 뒤 다시 골라 주세요.`, "error");
+      return;
+    }
+    if (now.chat) {
+      await chatAccount(pane, to, now.session);
+      await startProcess(pane, now.session, to);
+    } else {
+      await termAccount(pane, to, now.session);
+    }
+    notePane(pane, `이 칸은 이제 '${accountName(to)}' 계정으로 Claude 를 씁니다.`);
+    void loadAccounts(); // the pair just agreed to
+  } catch (e) {
+    notePane(pane, `계정을 바꾸지 못했습니다: ${e}`, "error", 12000);
+    return;
+  } finally {
+    handing.delete(pane);
+  }
+  if (then) await sendMessage(pane, then);
+}
+
+/** The person's answer on the card about a conversation another account
+ *  started: carry it on with `account`, the pane's own or the one it began on. */
+export async function carryOn(pane: PaneId, account: AccountId) {
+  const s = chats.byPane[pane];
+  if (!s || s.gen !== null) return;
+  // Only with the pane's own does it go somewhere new: that is the yes to
+  // remember.
+  const stays = account === (paneInfo(pane)?.claude_account ?? null);
+  try {
+    await chatAccount(pane, account, stays ? s.model.sessionId : null);
+  } catch (e) {
+    pushNotice(s.model, "error", `이어 가지 못했습니다: ${e}`);
+    return;
+  }
+  await startProcess(pane, s.model.sessionId, account);
 }
 
 /** Restart a chat whose process ended, continuing the same conversation. */

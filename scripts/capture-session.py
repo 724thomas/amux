@@ -111,8 +111,9 @@ def rpc(sock_path: Path, method: str):
 def to_saved_layout(node, panes_by_id):
     """엔진의 LayoutNode(잎이 pane id)를 저장용 트리로 바꾼다.
 
-    잎에는 그 pane 의 디렉터리와, hook 이 알려 준 Claude 대화 id 를 적는다.
-    대화 id 는 hook 이 보고해 준 pane 에만 있고, 없으면 null 이다.
+    잎에는 그 pane 의 디렉터리와, hook 이 알려 준 Claude 대화 id, 그 대화가 쓰던
+    Claude 계정을 적는다. 대화 id 는 hook 이 보고해 준 pane 에만 있고, 없으면 null
+    이다. 계정은 amux 에서 따로 등록한 계정일 때만 있다.
     """
     if node["type"] == "leaf":
         pane = panes_by_id.get(node["pane"], {})
@@ -120,6 +121,7 @@ def to_saved_layout(node, panes_by_id):
             "type": "leaf",
             "cwd": (pane.get("meta") or {}).get("cwd"),
             "claude_session": pane.get("claude_session"),
+            "claude_account": pane.get("claude_account"),
         }
     return {
         "type": "split",

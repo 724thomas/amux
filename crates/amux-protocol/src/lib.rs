@@ -150,6 +150,10 @@ pub struct PaneInfo {
     /// reporting it.
     #[serde(default)]
     pub claude_session: Option<String>,
+    /// Id of the added Claude account this pane runs Claude on; `None` is the
+    /// person's own login.
+    #[serde(default)]
+    pub claude_account: Option<String>,
     /// The pane shows a structured Claude chat instead of its terminal. The
     /// shell underneath keeps running untouched; this only says which view is
     /// on screen and that a chat process owns the pane's agent status.

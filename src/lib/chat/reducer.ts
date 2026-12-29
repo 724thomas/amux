@@ -139,11 +139,38 @@ export type ChatItem =
       subtype: string;
       durationMs: number | null;
     }
-  | { id: number; kind: "notice"; tone: "info" | "error"; text: string };
+  | { id: number; kind: "notice"; tone: "info" | "error"; text: string }
+  /** The account ran out of quota and the turn stopped. */
+  | {
+      id: number;
+      kind: "account";
+      why: "limit";
+      /** The account it happened on (null: the person's own login). */
+      account: string | null;
+      /** Which limit ("five_hour", "seven_day", ...) and when it resets
+       *  (epoch seconds), where Claude said so. */
+      window: string | null;
+      resetsAt: number | null;
+    }
+  /** Another account started this conversation, so it was not carried on
+   *  (that would send all of it to `account`) before the person says so. */
+  | {
+      id: number;
+      kind: "account";
+      why: "other";
+      account: string | null;
+      /** Who started it: an account id, "main" (the person's own login), or
+       *  "" for an account amux does not have. */
+      by: string;
+    };
 
 export interface ChatModel {
   items: ChatItem[];
   status: ChatStatus;
+  /** The Claude account the process was started on (null: the own login). */
+  account: string | null;
+  /** The turn ran into a usage limit (`rate_limit_event`), not over yet. */
+  limited: { window: string | null; resetsAt: number | null } | null;
   sessionId: string | null;
   model: string | null;
   permissionMode: string | null;
@@ -233,6 +260,8 @@ export function createModel(): ChatModel {
   return {
     items: [],
     status: "starting",
+    account: null,
+    limited: null,
     sessionId: null,
     model: null,
     permissionMode: null,
@@ -852,6 +881,16 @@ function applyCompacted(m: ChatModel, meta: Json) {
   if (post !== null) m.ctxTokens = post;
 }
 
+/** The failed turn ended because the account is out of quota, not for another
+ *  reason after a limit was met on the way. Claude Code names it (2.1.358);
+ *  one that does not may still give the status of the API's answer, and one
+ *  that gives neither has only told about the limit itself. */
+function endedByLimit(m: ChatModel, obj: Json): boolean {
+  if (obj.api_error === "usage_limit_reached") return true;
+  if (!m.limited || obj.subtype !== "success") return false;
+  return obj.api_error_status == null || obj.api_error_status === 429;
+}
+
 function applyResult(m: ChatModel, obj: Json) {
   finishStreaming(m);
   m.compacting = false;
@@ -866,10 +905,17 @@ function applyResult(m: ChatModel, obj: Json) {
     subtype,
     durationMs: typeof obj.duration_ms === "number" ? obj.duration_ms : null,
   });
-  if (!ok && !interrupted) {
-    const why = typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : subtype;
-    notice(m, "error", `이번 차례가 오류로 끝났습니다: ${why}`);
+  if (!ok && !interrupted && endedByLimit(m, obj)) {
+    const { window, resetsAt } = m.limited ?? { window: null, resetsAt: null };
+    push(m, { kind: "account", why: "limit", account: m.account, window, resetsAt });
+  } else {
+    if (!ok && !interrupted) {
+      const why = typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : subtype;
+      notice(m, "error", `이번 차례가 오류로 끝났습니다: ${why}`);
+    }
+    if (m.limited) notice(m, "error", `사용 한도에 걸렸습니다 (${m.limited.window ?? "종류를 알 수 없음"}).`);
   }
+  m.limited = null;
   if (interrupted) cancelOpenCards(m);
   settleTools(m, interrupted ? "중지되어 실행되지 않았습니다." : "결과 없이 차례가 끝났습니다.");
   m.interrupting = false;
@@ -981,9 +1027,13 @@ export function applyLine(m: ChatModel, obj: Json) {
       applyResult(m, obj);
       return;
     case "rate_limit_event": {
+      // What it means for the turn shows at its end (see applyResult).
       const info = obj.rate_limit_info ?? {};
       if (info.status && info.status !== "allowed" && info.status !== "allowed_warning") {
-        notice(m, "error", `사용 한도에 걸렸습니다 (${info.rateLimitType ?? info.status}).`);
+        m.limited = {
+          window: info.rateLimitType ? String(info.rateLimitType) : null,
+          resetsAt: typeof info.resetsAt === "number" ? info.resetsAt : null,
+        };
       }
       return;
     }
@@ -1093,8 +1143,18 @@ export function noteClosed(m: ChatModel) {
   m.requesting = false;
   m.compacting = false;
   m.interrupting = false;
+  m.limited = null;
   m.exitCode = null;
   notice(m, "info", "채팅을 닫았습니다. 다시 열면 같은 대화를 이어 갑니다.");
+}
+
+/** Claude was not started: another account (`by`) started the conversation. */
+export function noteOtherAccount(m: ChatModel, by: string) {
+  m.status = "exited";
+  const last = m.items.at(-1);
+  // Tried again without an answer: the question is still there.
+  if (last?.kind === "account" && last.why === "other" && last.account === m.account) return;
+  push(m, { kind: "account", why: "other", account: m.account, by });
 }
 
 export function applyStderr(m: ChatModel, line: string) {
@@ -1114,6 +1174,7 @@ export function applyExit(m: ChatModel, code: string) {
   m.pendingTurns = 0;
   m.requesting = false;
   m.compacting = false;
+  m.limited = null;
   const tail = m.stderrTail.slice(-5).join("\n");
   if (code && code !== "0") {
     notice(m, "error", `Claude 가 종료됐습니다 (종료 코드 ${code}).${tail ? "\n" + tail : ""}`);

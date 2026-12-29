@@ -12,6 +12,7 @@
   import {
     answerPermission,
     answerQuestion,
+    carryOn,
     chatOf,
     closeChat,
     editedBesides,
@@ -23,8 +24,12 @@
     setModel,
     setPermissionMode,
     setEffort,
+    switchAccount,
     type PermissionChoice,
   } from "./chat.svelte";
+  import { accountColor, accountName, accountOf, accounts, otherAccounts, refreshAccountUsage } from "../accounts.svelte";
+  import AccountMenu from "../AccountMenu.svelte";
+  import Dot from "../Dot.svelte";
   import { EDIT_TOOLS, type ChatItem, type Question, type SlashCommand } from "./reducer";
   import EditCard from "./EditCard.svelte";
   import FilesPanel from "./FilesPanel.svelte";
@@ -33,7 +38,7 @@
   import { dockBack, popOut, popout } from "./popout.svelte";
   import { renderMarkdown } from "./markdown";
   import { clip, inputJson, seconds, shortPath, toolSummary } from "./format";
-  import { ctxPercent, limitsShown, tone } from "./meter";
+  import { ctxPercent, limitsShown, limitsText, remaining, tone } from "./meter";
   import { knownWindow, usageFeed, watchUsage } from "./usage.svelte";
   import { historyRows } from "./history";
   import { stepDiff } from "./subagents";
@@ -194,7 +199,9 @@
   $effect(() => watchUsage());
   const ctxWindow = $derived(m ? (m.ctxWindow ?? knownWindow(m.ctxModel ?? m.model)) : null);
   const ctxPct = $derived(m ? ctxPercent(m.ctxTokens, ctxWindow) : null);
-  const limits = $derived(limitsShown(usageFeed.usage, usageFeed.nowSec));
+  const account = $derived(paneInfo(pane)?.claude_account ?? null);
+  const usage = $derived(account === null ? usageFeed.usage : (accountOf(account)?.usage ?? null));
+  const limits = $derived(limitsShown(usage, usageFeed.nowSec));
   const meterTitle = $derived.by(() => {
     const lines: string[] = [];
     if (ctxPct !== null && m?.ctxTokens != null && ctxWindow) {
@@ -208,6 +215,50 @@
     if (limits.length) lines.push("한도는 amux 가 5분마다 받아 오는 값입니다.");
     return lines.join("\n");
   });
+
+  // ---- cards about the account (out of quota, somebody else's conversation) ----
+  const LIMIT_LABEL: Record<string, string> = {
+    five_hour: "5시간",
+    seven_day: "주간",
+    seven_day_opus: "주간 Opus",
+    seven_day_sonnet: "주간 Sonnet",
+  };
+  /** Sent to Claude on the account the person picks on a limit card. The
+   *  message that ran into the limit is in the conversation already. */
+  const GO_ON = "한도에 걸려 멈춘 작업을 이어서 해 줘.";
+  /** The card that still asks for something: the last one, nothing having been
+   *  said since and the pane still on the account it is about. -1: none. */
+  const openCard = $derived.by(() => {
+    const items = m?.items ?? [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind === "user") return -1;
+      if (it.kind !== "account") continue;
+      return it.account === account && (it.why === "limit" || status === "exited") ? it.id : -1;
+    }
+    return -1;
+  });
+  /** That card asks whose conversation this is to be: until it is answered
+   *  Claude does not start and nothing can be sent. */
+  const asking = $derived.by(() => {
+    const it = m?.items[openCard];
+    return it?.kind === "account" && it.why === "other";
+  });
+  // The person is about to choose by these numbers.
+  $effect(() => {
+    if (openCard >= 0) untrack(() => void refreshAccountUsage());
+  });
+  function resetsText(at: number): string {
+    if (at <= usageFeed.nowSec) return "지금은 한도가 풀렸습니다.";
+    const when = new Date(at * 1000).toLocaleString("ko-KR", {
+      month: "long",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const left = remaining(at, usageFeed.nowSec).replace("d", "일").replace("h", "시간").replace("m", "분");
+    return `${left} 뒤에 풀립니다 (${when}).`;
+  }
 
   /** Long changes in the taken-over history the person opened in full. */
   let historyOpen = $state<Record<number, boolean>>({});
@@ -771,6 +822,7 @@
           >{#if ctxPct !== null}<span class="t-{tone(ctxPct)}">[ctx:{ctxPct}%]</span>{/if}{#if ctxPct !== null && limits.length}{" / "}{/if}{#if limits.length}[{#each limits as l, i (l.label)}{i ? ", " : ""}<span class="t-{tone(l.pct)}">{l.when ? `${l.when} ` : ""}{l.pct}%</span>{/each}]{/if}</span
         >
       {/if}
+      <AccountMenu {pane} />
       <Dropdown
         title="Effort: Claude 가 얼마나 깊이 생각할지 (높을수록 느리고 꼼꼼함, 다음 응답부터 적용). max 는 차례 사이에 Claude 를 같은 대화로 다시 시작합니다."
         value={m.effort ?? ""}
@@ -1045,6 +1097,55 @@
             <div class="turn" class:bad={!item.ok && !item.interrupted}><span>{turnLabel(item)}</span></div>
           {:else if item.kind === "notice"}
             <div class="notice {item.tone}">{item.text}</div>
+          {:else if item.kind === "account"}
+            {@const open = item.id === openCard}
+            {@const name = accountName(item.account)}
+            <div class="card account" class:settled={!open}>
+              {#if item.why === "limit"}
+                <div class="card-title">'{name}' 계정의 {LIMIT_LABEL[item.window ?? ""] ?? ""} 사용 한도에 걸려 멈췄습니다</div>
+                {#if item.resetsAt}<div class="muted">{resetsText(item.resetsAt)}</div>{/if}
+                {#if open}
+                  {@const others = otherAccounts(account)}
+                  {#if others.length}
+                    <div>다른 계정으로 이 대화를 이어 갈 수 있습니다. 이 칸만 바뀝니다.</div>
+                    <div class="actions">
+                      {#each others as other (other.id)}
+                        {@const used = limitsText(other.usage, usageFeed.nowSec)}
+                        <button onclick={() => void switchAccount(pane, other.id, GO_ON)}
+                          ><Dot color={accountColor(other.id)} /> '{other.name}' 계정으로 이어 가기{used
+                            ? ` (${used} 사용)`
+                            : ""}</button
+                        >
+                      {/each}
+                    </div>
+                  {:else if accounts.supported}
+                    <div class="muted">
+                      다른 Claude 계정이 있으면 ⚙ 설정의 "Claude 계정" 에 등록해 두고 여기서 이어 갈 수 있습니다.
+                    </div>
+                  {/if}
+                {/if}
+              {:else}
+                {@const starter = item.by === "" ? undefined : accountOf(item.by === "main" ? null : item.by)}
+                <div class="card-title">
+                  {starter ? `'${starter.name}'` : "다른"} 계정에서 시작한 대화라 아직 이어 가지 않았습니다
+                </div>
+                <div class="muted">
+                  '{name}' 계정으로 이어 가면 지금까지 나눈 대화와 Claude 가 읽은 파일 내용이 그 계정으로 보내집니다.
+                </div>
+                {#if open}
+                  <div class="actions">
+                    {#if starter}
+                      <button class="primary" onclick={() => void carryOn(pane, starter.id)}
+                        ><Dot color={accountColor(starter.id)} /> '{starter.name}' 계정으로 이어 가기</button
+                      >
+                    {/if}
+                    <button onclick={() => void carryOn(pane, account)}
+                      ><Dot color={accountColor(account)} /> '{name}' 계정으로 이어 가기</button
+                    >
+                  </div>
+                {/if}
+              {/if}
+            </div>
           {/if}
         {/each}
         {#if m.compacting}
@@ -1058,7 +1159,7 @@
     </div>
 
     <div class="bottom" bind:clientHeight={bottomHeight}>
-    {#if status === "exited"}
+    {#if status === "exited" && !asking}
       <div class="exited-bar">
         Claude 세션이 끝났습니다.
         <button onclick={() => void restartChat(pane)}>이어서 다시 시작</button>
@@ -1088,11 +1189,13 @@
         bind:this={input}
         bind:value={s.draft}
         rows="1"
-        placeholder={status === "exited"
-          ? "보내면 Claude 를 다시 시작해 이어 갑니다"
-          : busy
-            ? "작업 중에도 보낼 수 있습니다 (지금 차례가 끝나면 이어서 처리)"
-            : "Claude 에게 메시지 보내기 (/ 명령과 스킬, ↑ 이전 프롬프트)"}
+        placeholder={asking
+          ? "위 카드에서 어느 계정으로 이어 갈지 먼저 골라 주세요"
+          : status === "exited"
+            ? "보내면 Claude 를 다시 시작해 이어 갑니다"
+            : busy
+              ? "작업 중에도 보낼 수 있습니다 (지금 차례가 끝나면 이어서 처리)"
+              : "Claude 에게 메시지 보내기 (/ 명령과 스킬, ↑ 이전 프롬프트)"}
         onkeydown={onKey}
         oninput={() => (recall = null)}
         oncompositionstart={() => (composing = true)}
@@ -1660,6 +1763,9 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 2px;
+  }
+  .actions :global(.dot) {
+    margin-right: 0.25em;
   }
   .settled-label {
     font-size: 0.88em;

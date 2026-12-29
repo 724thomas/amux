@@ -19,6 +19,7 @@ use indexmap::IndexMap;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::broadcast;
 
+use crate::accounts::{self, Store};
 use crate::layout;
 use crate::osc::OscEvent;
 use crate::pane::{OutputSink, Pane};
@@ -163,6 +164,9 @@ pub struct Engine {
     /// Set by `shutdown`. Stops the session autosave from writing the
     /// half-torn-down state it would otherwise see on the way out.
     shutting_down: AtomicBool,
+    /// The Claude account new workspaces start on (`None`: the person's own
+    /// login). The app sets it from the saved accounts.
+    default_account: RwLock<Option<String>>,
 }
 
 impl Engine {
@@ -175,6 +179,7 @@ impl Engine {
             window_focused: AtomicBool::new(true),
             history: Mutex::new(VecDeque::new()),
             shutting_down: AtomicBool::new(false),
+            default_account: RwLock::new(None),
         })
     }
 
@@ -193,8 +198,21 @@ impl Engine {
         cols: u16,
         rows: u16,
         cwd: Option<std::path::PathBuf>,
+        account: Option<String>,
     ) -> Result<Arc<Pane>, EngineError> {
         let id = PaneId::new();
+        // An account that cannot be used (removed since the pane was saved)
+        // must not cost the person the pane: it starts on their own login, and
+        // shows that it does. One that only could not be got ready this time
+        // is kept, or the next save would forget it.
+        let account = account.and_then(|account| match accounts::ready(&account) {
+            Ok(env) => Some((account, env)),
+            Err(e) => {
+                let kept = Store::open().and_then(|store| store.env_unprepared(&account));
+                tracing::warn!("claude account {account}: {e}; the pane keeps it: {}", kept.is_some());
+                kept.map(|env| (account, env))
+            }
+        });
         let engine = Arc::downgrade(self);
         let engine_for_osc = Arc::downgrade(self);
         let pane = Pane::spawn(
@@ -204,6 +222,7 @@ impl Engine {
             cols,
             rows,
             cwd,
+            account,
             move || {
                 // Shell exited → remove the pane from its layout, like tmux.
                 if let Some(engine) = engine.upgrade() {
@@ -239,9 +258,23 @@ impl Engine {
         cols: u16,
         rows: u16,
     ) -> Result<(WorkspaceId, TabId, PaneId), EngineError> {
+        let account = self.default_account.read().clone();
+        self.create_workspace_on(account, name, tab_name, cwd, cols, rows)
+    }
+
+    /// `create_workspace` on a given Claude account instead of the default.
+    pub fn create_workspace_on(
+        self: &Arc<Self>,
+        account: Option<String>,
+        name: Option<String>,
+        tab_name: Option<String>,
+        cwd: Option<std::path::PathBuf>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(WorkspaceId, TabId, PaneId), EngineError> {
         let ws_id = WorkspaceId::new();
         let tab_id = TabId::new();
-        let pane = self.spawn_pane(ws_id, tab_id, cols, rows, cwd)?;
+        let pane = self.spawn_pane(ws_id, tab_id, cols, rows, cwd, account)?;
         let mut ws = self.workspaces.write();
         ws.created_count += 1;
         let name = name.unwrap_or_else(|| format!("워크스페이스 {}", ws.created_count));
@@ -335,7 +368,8 @@ impl Engine {
 
     /// Open a tab in `workspace` with one fresh pane. The pane inherits the
     /// directory the workspace's currently visible pane sits in, so a new tab
-    /// starts where the user is working rather than at `$HOME`.
+    /// starts where the user is working rather than at `$HOME`. It inherits
+    /// that pane's Claude account for the same reason.
     pub fn new_tab(
         self: &Arc<Self>,
         workspace: WorkspaceId,
@@ -343,22 +377,23 @@ impl Engine {
         cols: u16,
         rows: u16,
     ) -> Result<(TabId, PaneId), EngineError> {
-        let cwd = {
-            let ws = self.workspaces.read();
-            let visible = ws
-                .map
-                .get(&workspace)
-                .ok_or(EngineError::WorkspaceNotFound(workspace))?
-                .visible_pane();
-            drop(ws);
-            visible
-                .and_then(|p| self.pane(p).ok())
-                .and_then(|p| p.meta.lock().cwd.clone())
-                .map(Into::into)
-        };
+        let account = self.visible_pane(workspace)?.and_then(|p| p.claude_account.lock().clone());
+        self.new_tab_on(account, workspace, name, cols, rows)
+    }
+
+    /// `new_tab` on a given Claude account.
+    pub fn new_tab_on(
+        self: &Arc<Self>,
+        account: Option<String>,
+        workspace: WorkspaceId,
+        name: Option<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(TabId, PaneId), EngineError> {
+        let cwd = self.visible_pane(workspace)?.and_then(|p| p.meta.lock().cwd.clone()).map(Into::into);
 
         let tab_id = TabId::new();
-        let pane = self.spawn_pane(workspace, tab_id, cols, rows, cwd)?;
+        let pane = self.spawn_pane(workspace, tab_id, cols, rows, cwd, account)?;
         let mut ws = self.workspaces.write();
         if !ws.map.contains_key(&workspace) {
             drop(ws);
@@ -383,6 +418,18 @@ impl Engine {
         drop(ws);
         self.notify_state_changed();
         Ok((tab_id, pane.id))
+    }
+
+    /// The pane `workspace` has on screen, which a new tab takes after.
+    fn visible_pane(&self, workspace: WorkspaceId) -> Result<Option<Arc<Pane>>, EngineError> {
+        let visible = self
+            .workspaces
+            .read()
+            .map
+            .get(&workspace)
+            .ok_or(EngineError::WorkspaceNotFound(workspace))?
+            .visible_pane();
+        Ok(visible.and_then(|p| self.pane(p).ok()))
     }
 
     /// Close a tab and every pane in it. Emptying the workspace closes that too.
@@ -468,12 +515,14 @@ impl Engine {
         rows: u16,
     ) -> Result<PaneId, EngineError> {
         let target_pane = self.pane(target)?;
-        // New pane inherits the directory the target is currently in.
+        // New pane inherits the directory the target is currently in, and its
+        // Claude account.
         let cwd = target_pane.meta.lock().cwd.clone().map(Into::into);
+        let account = target_pane.claude_account.lock().clone();
         let ws_id = target_pane.workspace;
         let tab_id = *target_pane.tab.lock();
 
-        let pane = self.spawn_pane(ws_id, tab_id, cols, rows, cwd)?;
+        let pane = self.spawn_pane(ws_id, tab_id, cols, rows, cwd, account)?;
         let mut ws = self.workspaces.write();
         let Some(wstate) = ws.map.get_mut(&ws_id) else {
             drop(ws);
@@ -907,6 +956,50 @@ impl Engine {
         Ok(())
     }
 
+    /// The Claude account new workspaces start on; `None` is the person's own.
+    pub fn set_default_account(&self, account: Option<String>) {
+        *self.default_account.write() = account;
+    }
+
+    /// Put a pane on another Claude account. Takes effect at the next Claude
+    /// started there, by the app (a chat) or typed at the shell with
+    /// [`Self::type_claude`]; one already running keeps the account it has.
+    pub fn set_pane_account(&self, id: PaneId, account: Option<String>) -> Result<(), EngineError> {
+        let pane = self.pane(id)?;
+        if let Some(account) = &account {
+            accounts::ready(account).map_err(|e| EngineError::Other(e.into()))?;
+        }
+        *pane.claude_account.lock() = account;
+        self.notify_state_changed();
+        Ok(())
+    }
+
+    /// How many panes run Claude on an account, or have a shell that would.
+    pub fn panes_on_account(&self, account: &str) -> usize {
+        let on = |slot: &Mutex<Option<String>>| slot.lock().as_deref() == Some(account);
+        self.panes.read().values().filter(|p| on(&p.claude_account) || on(&p.shell_account)).count()
+    }
+
+    /// Type a `claude …` command line at a pane's shell so that it runs on the
+    /// pane's account. An empty `command` only brings the shell to that account.
+    ///
+    /// The shell got its account when it was opened. If the pane has changed
+    /// accounts since, the line sets the shell's variables first (rather than
+    /// passing them to this one command), so a `claude` the person types there
+    /// later agrees with what the pane shows. The caller makes sure the shell is
+    /// at its prompt, and that `command` holds no outside text.
+    pub fn type_claude(&self, id: PaneId, command: &str) -> Result<(), EngineError> {
+        let pane = self.pane(id)?;
+        let line = match Store::open() {
+            Some(store) => claude_line(&store, &pane, command),
+            None => command.to_owned(),
+        };
+        if line.is_empty() {
+            return Ok(());
+        }
+        self.write_pane(id, format!("{line}\r").as_bytes())
+    }
+
     /// Switch a pane between its terminal and a structured Claude chat view.
     /// Only the flag lives here; the chat process itself belongs to the app
     /// layer. Leaving chat mode also hands the status back to the heuristic.
@@ -983,6 +1076,7 @@ impl Engine {
                     status: *p.status.lock(),
                     exited: p.has_exited(),
                     claude_session: p.claude_session.lock().clone(),
+                    claude_account: p.claude_account.lock().clone(),
                     chat: p.chat.load(Ordering::SeqCst),
                     unanswered_since_ms: Some(p.unanswered_since_ms.load(Ordering::SeqCst)).filter(|&m| m != 0),
                     ended_mid_turn: p.ended_mid_turn.load(Ordering::SeqCst),
@@ -1012,12 +1106,19 @@ impl Engine {
             Some(pane) => SavedLayout::Leaf {
                 cwd: pane.meta.lock().cwd.clone(),
                 claude_session: pane.claude_session.lock().clone(),
+                claude_account: pane.claude_account.lock().clone(),
                 chat: pane.chat.load(Ordering::SeqCst),
                 // The pin is the user's mark; any other status is live state
                 // that the restored pane re-derives by itself.
                 done: pane.status.lock().is_pinned(),
             },
-            None => SavedLayout::Leaf { cwd: None, claude_session: None, chat: false, done: false },
+            None => SavedLayout::Leaf {
+                cwd: None,
+                claude_session: None,
+                claude_account: None,
+                chat: false,
+                done: false,
+            },
         };
         SavedSession {
             version: session::FORMAT_VERSION,
@@ -1179,8 +1280,7 @@ impl Engine {
                     // `session` was validated by `claude_transcript_exists`
                     // before it got here, so it cannot carry shell syntax, and
                     // `resume_command` vets the effort level for the same reason.
-                    let line = format!("{}\r", prefs.resume_command(&session));
-                    let _ = engine.write_pane(id, line.as_bytes());
+                    let _ = engine.type_claude(id, &prefs.resume_command(&session));
                     typed.push(id);
                 }
                 answer_resume_dialogs(&engine, typed, prefs.mode);
@@ -1202,14 +1302,14 @@ impl Engine {
         out: &mut Respawn,
     ) -> Result<LayoutNode, EngineError> {
         match node {
-            SavedLayout::Leaf { cwd, claude_session, chat, done } => {
+            SavedLayout::Leaf { cwd, claude_session, claude_account, chat, done } => {
                 // A directory that has since been deleted or renamed must not
                 // sink the restore: drop it and let the shell start at $HOME.
                 let cwd = cwd
                     .as_ref()
                     .map(std::path::PathBuf::from)
                     .filter(|path| path.is_dir());
-                let pane = self.spawn_pane(workspace, tab, cols, rows, cwd)?;
+                let pane = self.spawn_pane(workspace, tab, cols, rows, cwd, claude_account.clone())?;
                 out.panes.push(pane.id);
                 // Only offer to resume a conversation Claude can still find.
                 // A deleted transcript would leave the pane showing an error
@@ -1506,6 +1606,37 @@ impl Engine {
             pane.kill();
         }
     }
+}
+
+/// `command` as typed at `pane`'s shell so that it runs on the pane's account,
+/// and note that the shell is on that account from then on.
+fn claude_line(store: &Store, pane: &Pane, command: &str) -> String {
+    let account = pane.claude_account.lock().clone();
+    let mut parts = Vec::new();
+    let mut command = command.to_owned();
+    let mut shell_account = pane.shell_account.lock();
+    if *shell_account != account {
+        let env = store.env(account.as_deref());
+        if let Some(change) = accounts::shell_env(&env) {
+            // Ctrl+E Ctrl+U first: anything the person had begun to type at this
+            // prompt would run together with the line. The space keeps the folder
+            // names out of the shell's history where they have it skip such lines.
+            parts.push(format!("\x05\x15 {change}"));
+            *shell_account = account.clone();
+        } else if !command.is_empty() {
+            // A shell that cannot be changed over: this one command at least.
+            command = format!("{} {command}", accounts::command_env(&env));
+        }
+    }
+    if !command.is_empty() {
+        let cwd = account.and_then(|_| crate::meta::compute(pane).cwd);
+        let settings = cwd.and_then(|cwd| store.memory_settings(cwd.as_ref()));
+        parts.push(match settings {
+            Some(settings) => format!("{command} --settings {}", accounts::quoted(&settings)),
+            None => command,
+        });
+    }
+    parts.join("; ")
 }
 
 /// Answer Claude Code's summary-or-full menu on the panes a restore just typed
@@ -2017,7 +2148,13 @@ mod tests {
                 name: "복구된 것".into(),
                 tabs: vec![SavedTab {
                     name: "탭 1".into(),
-                    layout: SavedLayout::Leaf { cwd: None, claude_session: None, chat: false, done: false },
+                    layout: SavedLayout::Leaf {
+                        cwd: None,
+                        claude_session: None,
+                        claude_account: None,
+                        chat: false,
+                        done: false,
+                    },
                     active_pane: 0,
                 }],
                 active_tab: 0,
@@ -2166,6 +2303,7 @@ mod tests {
                         cwd: None,
                         // No such transcript, so nothing may be typed.
                         claude_session: Some("00000000-0000-4000-8000-000000000000".into()),
+                        claude_account: None,
                         chat: false,
                         done: false,
                     },

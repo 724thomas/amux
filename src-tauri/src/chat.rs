@@ -33,11 +33,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use amux_core::pane::Pane;
 use amux_core::Engine;
 use amux_protocol::{env_keys, NotifyKind, PaneId};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
+
+use crate::accounts;
 
 /// Every spawn gets a fresh number. Lines are tagged with it so output from a
 /// chat that was stopped (and is still draining) can never land in the chat
@@ -260,7 +263,7 @@ fn shut_down(proc: ChatProc) {
 }
 
 #[cfg(unix)]
-fn signal(pid: u32, hard: bool) {
+pub(crate) fn signal(pid: u32, hard: bool) {
     let sig = if hard { "-KILL" } else { "-TERM" };
     let _ = Command::new("kill").arg(sig).arg(pid.to_string()).status();
 }
@@ -269,7 +272,7 @@ fn signal(pid: u32, hard: bool) {
 /// process tree outright (Claude and the tools it is running). Its transcript
 /// is on disk already, so the conversation can still be resumed.
 #[cfg(windows)]
-fn signal(pid: u32, _hard: bool) {
+pub(crate) fn signal(pid: u32, _hard: bool) {
     amux_core::win_proc::terminate_tree(pid);
 }
 
@@ -384,6 +387,9 @@ pub fn chat_start(
     chats.stop(pane);
 
     let cwd = chat_cwd(engine, pane)?;
+    let account = info.claude_account.lock().clone();
+    let resumed = resume.as_deref().filter(|s| !s.is_empty());
+    let launch = accounts::launch(account.as_deref(), resumed, cwd.as_deref(), &claude)?;
 
     let mut cmd = Command::new(&claude);
     no_window(&mut cmd);
@@ -394,11 +400,18 @@ pub fn chat_start(
         effort.as_deref(),
         name.as_deref(),
     ));
+    cmd.args(launch.args);
     if let Some(cwd) = &cwd {
         cmd.current_dir(cwd);
     }
     for key in SESSION_IDENTITY_ENV {
         cmd.env_remove(key);
+    }
+    for (key, value) in launch.env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
     }
     cmd.env(env_keys::PANE_ID, pane.to_string());
     cmd.env(env_keys::WORKSPACE_ID, info.workspace.to_string());
@@ -416,7 +429,10 @@ pub fn chat_start(
     log_line(
         &log,
         "start",
-        &format!("{} cwd={:?} model={:?} mode={:?} resume={:?}", claude.display(), cwd, model, permission_mode, resume),
+        &format!(
+            "{} cwd={cwd:?} model={model:?} mode={permission_mode:?} resume={resume:?} account={account:?}",
+            claude.display()
+        ),
     );
 
     // stderr: drained in its own thread, or a chatty child would block once
@@ -600,20 +616,24 @@ fn hand_back(engine: &Engine, chats: &Chats, pane: PaneId, session: &str) -> Res
         return Ok(false);
     }
     let p = engine.pane(pane).map_err(err)?;
-    // Only type at an idle prompt. Unix asks for the foreground process group;
-    // Windows has none (`shell_pid` is always `None` there), so it asks whether
-    // anything runs under the shell.
-    let shell = p.child_pid();
-    #[cfg(unix)]
-    let at_prompt = shell.is_some() && p.shell_pid() == shell;
-    #[cfg(not(unix))]
-    let at_prompt = shell.is_some() && !p.app_running();
-    if !at_prompt {
+    if !at_prompt(&p) {
         return Ok(false);
     }
-    let line = format!("{}\r", amux_core::session::ResumePrefs::default().resume_command(session));
-    engine.write_pane(pane, line.as_bytes()).map_err(err)?;
+    let command = amux_core::session::ResumePrefs::default().resume_command(session);
+    engine.type_claude(pane, &command).map_err(err)?;
     Ok(true)
+}
+
+/// The pane's shell is at its prompt, the only time amux types a command there.
+/// Unix asks for the foreground process group; Windows has none (`shell_pid` is
+/// always `None` there), so it asks whether anything runs under the shell.
+pub(crate) fn at_prompt(pane: &Pane) -> bool {
+    let shell = pane.child_pid();
+    #[cfg(unix)]
+    let idle = pane.shell_pid() == shell;
+    #[cfg(not(unix))]
+    let idle = !pane.app_running();
+    shell.is_some() && idle
 }
 
 /// `begin_stop`, then wait for the process to end (SIGKILL after the same

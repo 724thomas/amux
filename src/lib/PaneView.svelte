@@ -1,6 +1,7 @@
 <script lang="ts">
   // One terminal pane: click-to-focus, focus ring, hover toolbar,
   // pane actions in the terminal's context menu, drag-rearrange.
+  import AccountMenu from "./AccountMenu.svelte";
   import Terminal from "./Terminal.svelte";
   import ChatView from "./chat/ChatView.svelte";
   import TermFiles from "./chat/TermFiles.svelte";
@@ -238,6 +239,8 @@
       >
         {popped ? "⧉" : "📂"}
       </button>
+      <!-- The chat has it in its header. -->
+      <span class="account"><AccountMenu {pane} /></span>
     {/if}
     <button
       title="오른쪽으로 분할 (Ctrl+Shift+D)"
@@ -528,6 +531,11 @@
   }
   .toolbar .drag-handle {
     cursor: grab;
+  }
+  /* No box of its own, so there is no gap where the menu draws nothing. */
+  .toolbar .account {
+    display: contents;
+    font-size: 0.8rem;
   }
   /* The only toolbar button with a latched state: filled while DONE is pinned,
      so the toggle reads as on/off without opening the sidebar. */

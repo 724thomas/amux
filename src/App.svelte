@@ -8,6 +8,8 @@
   import CloseConfirm from "./lib/CloseConfirm.svelte";
   import HistorySearch from "./lib/HistorySearch.svelte";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
+  import AccountsDialog from "./lib/AccountsDialog.svelte";
+  import { accounts, loadAccounts } from "./lib/accounts.svelte";
   import { checkForUpdate } from "./lib/update.svelte";
   import {
     app,
@@ -117,6 +119,7 @@
 
   onMount(() => {
     void initState();
+    void loadAccounts();
     // Newer amux on GitHub? Once per launch, for the empty start screen.
     checkForUpdate();
     // Closing the window (its ×, Alt+F4) kills every terminal, so it asks
@@ -172,6 +175,10 @@
 
 {#if historySearch.open}
   <HistorySearch />
+{/if}
+
+{#if accounts.dialog}
+  <AccountsDialog />
 {/if}
 
 {#if closeConfirm.open}

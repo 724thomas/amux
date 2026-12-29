@@ -385,8 +385,10 @@ let settleCloseConfirm: ((ok: boolean) => void) | null = null;
 
 /** Show the dialog and wait for the answer. A request that arrives while the
  *  dialog is already up (Ctrl+W held down, the window's × clicked twice) is
- *  answered "no" instead of stacking a second dialog. */
-function askClose(title: string, detail: string): Promise<boolean> {
+ *  answered "no" instead of stacking a second dialog. Also asks before other
+ *  things that cannot be taken back (a conversation going to another account,
+ *  an account being removed). */
+export function askClose(title: string, detail: string): Promise<boolean> {
   if (closeConfirm.open) return Promise.resolve(false);
   closeConfirm.title = title;
   closeConfirm.detail = detail;

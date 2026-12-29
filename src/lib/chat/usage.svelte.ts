@@ -4,6 +4,7 @@
 // seen, kept across launches.
 
 import { untrack } from "svelte";
+import { loadAccounts, severalAccounts } from "../accounts.svelte";
 import { claudeUsage, type ClaudeUsage } from "../ipc";
 
 /** The file changes every five minutes; "time left" moves every minute. */
@@ -24,6 +25,9 @@ async function refresh() {
     usageFeed.usage = null;
   }
   usageFeed.nowSec = Math.floor(Date.now() / 1000);
+  // The added accounts' numbers, polled on the same schedule (each in a file
+  // of its own, read with the list).
+  if (severalAccounts()) await loadAccounts();
 }
 
 /** Keep `usageFeed` current while the caller is mounted. Call it from an

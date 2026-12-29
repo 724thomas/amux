@@ -44,6 +44,9 @@ export interface PaneInfo {
   /** Id of the Claude Code conversation running here, reported by the hooks.
    *  Saved with the layout so a restore can bring the conversation back. */
   claude_session: string | null;
+  /** The added Claude account this pane runs Claude on; null: the person's own
+   *  login (see accounts.svelte.ts). */
+  claude_account: string | null;
   /** A structured Claude chat covers this pane's terminal (see chat/). */
   chat?: boolean;
 }
@@ -471,3 +474,56 @@ export interface ClaudeUsage {
 /** What amux's poller last fetched (every five minutes), the file the
  *  terminal status line reads too; null before the first success. */
 export const claudeUsage = () => invoke<ClaudeUsage | null>("claude_usage");
+
+// -- Claude accounts (src-tauri/src/accounts.rs). `null` is the person's own login.
+
+export type AccountId = string | null;
+
+export interface ClaudeAccount {
+  id: AccountId;
+  /** The person's own word for it, never made from the email. */
+  name: string;
+  /** A key of `ACCOUNT_COLORS` (accounts.svelte.ts). */
+  color: string;
+  /** Who it is signed in as; null: signed out, or (own login) not asked yet. */
+  login: { email: string; org: string; plan: string } | null;
+  usage: ClaudeUsage | null;
+  /** The name of an earlier account in the list with the same login. */
+  same_as: string | null;
+}
+export interface AccountsState {
+  /** False where accounts do not work (Windows). */
+  supported: boolean;
+  /** The person's own login first, then the added ones. */
+  accounts: ClaudeAccount[];
+  /** Where new workspaces start. */
+  default: AccountId;
+  /** `from>to` pairs the person agreed to send conversations between; the own
+   *  login is `main` here. */
+  approved: string[];
+}
+export const accountsState = () => invoke<AccountsState>("accounts_state");
+/** Ask Claude Code who the account is signed in as. */
+export const accountsCheck = (account: AccountId) => invoke<AccountsState>("accounts_check", { account });
+/** The same list with usage at most a minute old (starts `claude` per account). */
+export const accountsUsage = () => invoke<AccountsState>("accounts_usage");
+export const accountsAdd = (name: string, color: string) => invoke<string>("accounts_add", { name, color });
+export const accountsRename = (account: AccountId, name: string) =>
+  invoke<AccountsState>("accounts_rename", { account, name });
+export const accountsSetColor = (account: AccountId, color: string) =>
+  invoke<AccountsState>("accounts_set_color", { account, color });
+export const accountsSetDefault = (account: AccountId) =>
+  invoke<AccountsState>("accounts_set_default", { account });
+/** Open a tab on the account with `claude auth login` typed in it. */
+export const accountsLogin = (account: string, workspace: WorkspaceId | null, cols = 80, rows = 24) =>
+  invoke<PaneId>("accounts_login", { account, workspace, cols, rows });
+/** The second answer: Anthropic knows that the login was signed out. */
+export const accountsRemove = (account: string) => invoke<[AccountsState, boolean]>("accounts_remove", { account });
+/** Put a chat's pane on an account, `session` coming along (the person agreed).
+ *  The chat has to be started again after. */
+export const chatAccount = (pane: PaneId, account: AccountId, session: string | null) =>
+  invoke<void>("chat_account", { pane, account, session });
+/** The same for a terminal pane: the Claude running `session` there ends and
+ *  goes on on the account; without one, only the shell changes over. */
+export const termAccount = (pane: PaneId, account: AccountId, session: string | null) =>
+  invoke<void>("term_account", { pane, account, session });
