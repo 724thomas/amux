@@ -892,6 +892,7 @@
       unregisterComposer();
       unregisterFocus();
       observer.disconnect();
+      cancelAnimationFrame(resizeRaf);
       cancelAnimationFrame(waveRaf);
       host.removeEventListener("keydown", stampKey, true);
       xtermTextarea?.removeEventListener("compositionstart", imeOn);

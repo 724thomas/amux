@@ -9,7 +9,10 @@
   import HistorySearch from "./lib/HistorySearch.svelte";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
   import AccountsDialog from "./lib/AccountsDialog.svelte";
+  import SchedulesDialog from "./lib/SchedulesDialog.svelte";
+  import WorktreesDialog from "./lib/WorktreesDialog.svelte";
   import { accounts, loadAccounts } from "./lib/accounts.svelte";
+  import { initSchedules } from "./lib/schedules.svelte";
   import { checkForUpdate } from "./lib/update.svelte";
   import {
     app,
@@ -22,6 +25,7 @@
     closeConfirm,
     confirmCloseTab,
     confirmQuit,
+    dialogs,
     focusTerm,
     historySearch,
     restoreOffer,
@@ -118,8 +122,9 @@
   }
 
   onMount(() => {
-    void initState();
-    void loadAccounts();
+    // Schedules last: a run must not get ahead of the restore card, and needs
+    // to know the accounts.
+    void Promise.all([initState(), loadAccounts()]).then(initSchedules);
     // Newer amux on GitHub? Once per launch, for the empty start screen.
     checkForUpdate();
     // Closing the window (its ×, Alt+F4) kills every terminal, so it asks
@@ -179,6 +184,12 @@
 
 {#if accounts.dialog}
   <AccountsDialog />
+{/if}
+
+{#if dialogs.open === "schedules"}
+  <SchedulesDialog />
+{:else if dialogs.open === "worktrees"}
+  <WorktreesDialog />
 {/if}
 
 {#if closeConfirm.open}

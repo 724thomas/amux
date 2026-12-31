@@ -25,6 +25,7 @@
     clock,
     confirmCloseTab,
     confirmCloseWorkspace,
+    dialogs,
     focusTerm,
     paneInfo,
     tabHasBadge,
@@ -48,10 +49,26 @@
   import Dot from "./Dot.svelte";
   import { paneOfWorkspace } from "./state.svelte";
   import { normPath } from "./chat/paths";
+  import { atText, nextAt } from "./schedule";
+  import { schedules, waiting } from "./schedules.svelte";
 
   const snapshot = $derived(app.snapshot);
   // 지금 봐야 할 에이전트 (🟡 waiting → 🟢 processed, 오래된 순) — 하단 패널.
   const attn = $derived(attentionItems());
+
+  // 예약, under how many there are: the run that waits for an answer, or the
+  // schedule that runs first.
+  const upcoming = $derived.by(() => {
+    const asks = schedules.runs.find(waiting);
+    if (asks) return `답을 기다림: ${asks.name}`;
+    if (!schedules.jobs.length) return "";
+    if (!schedules.owner) return "다른 amux가 실행 중";
+    if (schedules.held) return "워크스페이스를 열면 시작";
+    const [first] = schedules.jobs
+      .map((job) => ({ name: job.name, at: nextAt(job.when, clock.now) }))
+      .sort((a, b) => a.at - b.at);
+    return `다음 ${atText(first.at, clock.now)} ${first.name}`;
+  });
 
   // Animated "processing" indicator: processing. → .. → ... → . (cycles).
   let dots = $state(1);
@@ -187,9 +204,12 @@
     }
   }
 
-  // Live mm:ss since the status began, for the attention rows.
+  // How long ago the status began, for the attention rows: "9:48", live, then
+  // "5시간", "8일".
   function fmt(since: number): string {
     const s = Math.max(0, Math.floor((clock.now - since) / 1000));
+    if (s >= 86_400) return `${Math.floor(s / 86_400)}일`;
+    if (s >= 3600) return `${Math.floor(s / 3600)}시간`;
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
 </script>
@@ -416,6 +436,11 @@
       {/each}
     </ul>
   </div>
+
+  <button class="sched" title={upcoming || "정해 둔 시각에 Claude에게 일 시키기"} onclick={() => (dialogs.open = "schedules")}>
+    <span class="sched-count">예약{schedules.jobs.length ? ` ${schedules.jobs.length}` : ""}</span>
+    {#if upcoming}<span class="sched-next">{upcoming}</span>{/if}
+  </button>
 
   <!-- One button for every setting: the panel opens above it, a click outside
        or Esc closes it. -->
@@ -903,6 +928,32 @@
   }
   .add-input::placeholder {
     color: var(--muted);
+  }
+  .sched {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    gap: 1px;
+    padding: 6px 10px 7px;
+    text-align: left;
+    font-size: 0.74rem;
+    color: var(--text-2);
+    background: none;
+    border: none;
+    border-top: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .sched:hover {
+    background: var(--surface-2);
+  }
+  .sched-count {
+    font-weight: 700;
+    color: var(--text);
+  }
+  .sched-next {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .settings-control {
     position: relative;

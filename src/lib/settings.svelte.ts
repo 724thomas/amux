@@ -22,6 +22,11 @@ interface Settings {
   /** A chat's file change opens the files pop-out window by itself (or, when
    *  it cannot open, the panel beside the conversation). Off: only ⧉ / 📂. */
   autoFilesPanel: boolean;
+  /** 작업 폴더: the folders whose repositories are looked for. */
+  workRoots: string[];
+  /** 작업 폴더: the branch work ends up in, where the person picked it, by the
+   *  repository's main folder. */
+  workBases: Record<string, string>;
 }
 
 const DEFAULTS: Settings = {
@@ -34,6 +39,8 @@ const DEFAULTS: Settings = {
   showComposer: true,
   chatByDefault: false,
   autoFilesPanel: true,
+  workRoots: ["~"],
+  workBases: {},
 };
 
 function load(): Settings {
@@ -107,6 +114,17 @@ export function toggleChatByDefault() {
 
 export function toggleAutoFilesPanel() {
   settings.autoFilesPanel = !settings.autoFilesPanel;
+  save();
+}
+
+/** No folder at all means the home folder. */
+export function setWorkRoots(roots: string[]) {
+  settings.workRoots = roots.length ? roots : DEFAULTS.workRoots;
+  save();
+}
+
+export function setWorkBase(repo: string, base: string) {
+  settings.workBases = { ...settings.workBases, [repo]: base };
   save();
 }
 

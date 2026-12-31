@@ -42,7 +42,15 @@ export interface LimitShown {
 
 /** A file older than this means amux stopped polling: show nothing rather
  *  than an old number. */
-const STALE_AFTER_SEC = 15 * 60;
+export const STALE_AFTER_SEC = 15 * 60;
+
+/** The limits an account can run into, as Claude Code calls them. */
+export const LIMIT_LABEL: Record<string, string> = {
+  five_hour: "5시간",
+  seven_day: "주간",
+  seven_day_opus: "주간 Opus",
+  seven_day_sonnet: "주간 Sonnet",
+};
 
 /** The 5-hour and weekly windows to show, in that order. A window past its
  *  reset is left out until amux's next poll (20 s after the reset). */

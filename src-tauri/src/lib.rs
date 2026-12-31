@@ -9,9 +9,11 @@ mod commands;
 mod handoff;
 mod named;
 mod popout;
+mod schedule;
 mod subagents;
 mod update;
 mod workdir;
+mod worktrees;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -42,6 +44,7 @@ pub fn run() {
         .manage(Arc::clone(&chats))
         .manage(popout::Popout::default())
         .manage(subagents::Subagents::default())
+        .manage(schedule::Holder::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::claude_usage,
@@ -56,6 +59,8 @@ pub fn run() {
             commands::move_workspace,
             commands::set_ratio,
             commands::new_tab,
+            commands::open_tab,
+            commands::folder_exists,
             commands::close_tab,
             commands::focus_tab,
             commands::rename_tab,
@@ -103,6 +108,14 @@ pub fn run() {
             accounts::accounts_remove,
             accounts::chat_account,
             accounts::term_account,
+            schedule::schedules_load,
+            schedule::schedules_save,
+            schedule::schedule_command,
+            schedule::schedule_alert,
+            worktrees::worktrees_list,
+            worktrees::worktree_contents,
+            worktrees::worktree_remove,
+            worktrees::worktree_keep,
         ])
         .setup(move |app| {
             engine.start_meta_sweeper();

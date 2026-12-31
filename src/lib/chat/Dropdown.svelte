@@ -3,6 +3,7 @@
   // picker. A native <select> opens a list drawn by GTK under WebKitGTK, which
   // ignores the app's colors (a white list with the theme's light text on it),
   // so the chat header uses this instead.
+  import { tick } from "svelte";
   import Dot from "../Dot.svelte";
 
   interface Option {
@@ -35,11 +36,36 @@
 
   let open = $state(false);
   let root = $state<HTMLElement>();
+  let menu = $state<HTMLElement>();
   const current = $derived(options.find((o) => o.value === value));
 
-  function choose(v: string) {
+  // Opened with the mouse, the focus stays where it is (in the chat's input).
+  // Opened with a key, it goes into the menu, and back to the button from there.
+  function toggle(e: MouseEvent) {
+    if (open) return shut();
+    open = true;
+    onopen?.();
+    if (e.detail) return;
+    void tick().then(() => (menu?.querySelector<HTMLElement>(".selected") ?? menu?.querySelector("button"))?.focus());
+  }
+
+  function shut() {
+    if (menu?.contains(document.activeElement)) root?.querySelector("button")?.focus();
     open = false;
+  }
+
+  function choose(v: string) {
+    shut();
     if (v !== value) onchange(v);
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    const all = [...(menu?.querySelectorAll("button") ?? [])];
+    const at = all.indexOf(document.activeElement as HTMLButtonElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: all.length - 1 }[e.key];
+    if (to === undefined || !all.length) return;
+    e.preventDefault();
+    all[Math.min(Math.max(to, 0), all.length - 1)].focus();
   }
 
   // Open: a click anywhere else, or Esc, closes it. Esc stops here so it does
@@ -53,7 +79,7 @@
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      open = false;
+      shut();
     };
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("keydown", key, true);
@@ -67,7 +93,15 @@
   });
 </script>
 
-<div class="dd" bind:this={root}>
+<div
+  class="dd"
+  role="presentation"
+  bind:this={root}
+  {onkeydown}
+  onfocusout={(e) => {
+    if (e.relatedTarget && !root?.contains(e.relatedTarget as Node)) open = false; // Tab went on
+  }}
+>
   <button
     class="dd-btn"
     {title}
@@ -75,17 +109,14 @@
     aria-haspopup="listbox"
     aria-expanded={open}
     onmousedown={(e) => e.preventDefault()}
-    onclick={() => {
-      open = !open;
-      if (open) onopen?.();
-    }}
+    onclick={toggle}
   >
     {#if current?.dot}<Dot color={current.dot} />{/if}
     <span class="dd-label">{current?.label ?? (value || placeholder)}</span>
     <span class="dd-caret">▾</span>
   </button>
   {#if open}
-    <div class="dd-menu" role="listbox">
+    <div class="dd-menu" role="listbox" bind:this={menu}>
       {#each options as o (o.value)}
         <button
           role="option"

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -19,10 +20,10 @@ use serde::Serialize;
 const MAX_OUTPUT: usize = 512 * 1024;
 const MAX_FILE: u64 = 512 * 1024;
 const MAX_ENTRIES: usize = 3000;
-const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Never worth listing outside a repository (inside one, .gitignore decides).
-const NOISE: &[&str] = &[
+pub(crate) const NOISE: &[&str] = &[
     "node_modules",
     "target",
     "dist",
@@ -72,46 +73,72 @@ fn err(e: impl std::fmt::Display) -> String {
 
 /// Run git in `root`; returns the exit code and up to MAX_OUTPUT of stdout.
 fn git(root: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
-    let mut child = crate::chat::no_window(&mut Command::new("git"))
-        .arg("--no-optional-locks")
-        .args(["-c", "core.quotepath=off", "-C"])
-        .arg(root)
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks").args(["-c", "core.quotepath=off", "-C"]).arg(root).args(args);
+    let ran = run(cmd.stderr(Stdio::null()), stdin, MAX_OUTPUT, Some(GIT_TIMEOUT))?;
+    Ok((ran.code, ran.out))
+}
+
+/// What a git that has ended left behind.
+pub(crate) struct Ran {
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+    /// `out` is not all of it.
+    pub cut: bool,
+    /// Empty when `stderr` was not piped.
+    pub err: String,
+}
+
+/// Run a git command to its end, keeping up to `most` bytes of what it prints.
+/// One that takes longer than `within` is killed. The caller sets `stderr`:
+/// piped, it is waited for until everything git has started lets go of it.
+pub(crate) fn run(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    most: usize,
+    within: Option<Duration>,
+) -> Result<Ran, String> {
+    let mut child = crate::chat::no_window(cmd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("git 을 실행하지 못했습니다: {e}"))?;
+        .map_err(|e| format!("git을 실행하지 못했습니다: {e}"))?;
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let input = input.to_vec();
         std::thread::spawn(move || {
             let _ = pipe.write_all(&input);
         });
     }
-    // Drain stdout on its own thread: a large output must not block git while
-    // we wait for it to exit.
-    let mut out = child.stdout.take().ok_or("git 출력 없음")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out).take(MAX_OUTPUT as u64).read_to_end(&mut buf);
-        let _ = std::io::copy(&mut out, &mut std::io::sink());
-        buf
-    });
+    let out = drain(child.stdout.take().ok_or("git 출력 없음")?, most);
+    let errors = child.stderr.take().map(|pipe| drain(pipe, most));
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(err)? {
             break status;
         }
-        if start.elapsed() > GIT_TIMEOUT {
+        if within.is_some_and(|within| start.elapsed() > within) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("git 이 너무 오래 걸려 멈췄습니다".into());
+            return Err("git이 너무 오래 걸려 멈췄습니다".into());
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let buf = reader.join().unwrap_or_default();
-    Ok((status.code(), buf))
+    let (out, cut) = out.join().map_err(|_| "git 출력 없음")?;
+    let (errors, _) = errors.map_or(Ok(Default::default()), JoinHandle::join).map_err(|_| "git 출력 없음")?;
+    Ok(Ran { code: status.code(), out, cut, err: String::from_utf8_lossy(&errors).trim().to_owned() })
+}
+
+/// Read a pipe on its own thread: a large output must not block git while we
+/// wait for it to exit. Returns the first `most` bytes, and whether that is not
+/// all of it.
+fn drain(mut pipe: impl Read + Send + 'static, most: usize) -> JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let read = (&mut pipe).take(most as u64).read_to_end(&mut buf);
+        let rest = std::io::copy(&mut pipe, &mut std::io::sink());
+        (buf, read.is_err() || !matches!(rest, Ok(0)))
+    })
 }
 
 /// `root` joined with `rel`, refusing anything that could leave the root.
@@ -142,7 +169,7 @@ fn still_inside(root: &Path, full: &Path) -> bool {
 /// git does not take reliably and the page cannot match against the
 /// `C:\work\file` paths Claude reports. Drop the prefix for an ordinary drive
 /// path (a verbatim UNC share keeps it: there is no shorter spelling).
-fn plain(p: PathBuf) -> PathBuf {
+pub(crate) fn plain(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = p.to_string_lossy();
@@ -462,6 +489,20 @@ mod tests {
         assert_eq!(get("c.txt").added, Some(2));
         assert_eq!(get("sub/b.txt").status, "deleted");
         assert!(!changes.iter().any(|c| c.path.ends_with(".log") || c.path.starts_with("build")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a setting makes git start may go on after git, with git's errors open.
+    #[test]
+    #[cfg(unix)]
+    fn status_does_not_wait_for_what_git_left_running() {
+        let dir = repo();
+        sh(&dir, &["config", "filter.lingers.clean", "sleep 5 >/dev/null </dev/null & cat"]);
+        fs::write(dir.join(".git/info/attributes"), "a.txt filter=lingers\n").unwrap();
+        let start = Instant::now();
+        let changes = status_of(&dir.to_string_lossy()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        assert!(changes.iter().any(|c| c.path == "a.txt" && c.added == Some(2)), "{changes:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

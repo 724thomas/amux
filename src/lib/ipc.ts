@@ -210,6 +210,35 @@ export const setRatio = (
 export const newTab = (workspace: WorkspaceId, name?: string, cols = 80, rows = 24) =>
   invoke<TabId>("new_tab", { workspace, name: name ?? null, cols, rows });
 
+export interface OpenTab {
+  /** The first workspace of this name, made when there is none; null: the one on screen. */
+  workspace?: string | null;
+  name?: string;
+  /** `~/work` or absolute. */
+  folder: string;
+  account: AccountId;
+  /** In front; false: behind what is on screen, which stays as it is. */
+  show: boolean;
+  /** Only for a scheduled run: what its notifications are titled. Until
+   *  `scheduleAlert` tells that it is over, the hooks announce nothing and the
+   *  tab stays `processing`. */
+  notifyTitle?: string;
+}
+/** Open a tab in a folder of its own. Fails when the folder or the account is gone. */
+export const openTab = (t: OpenTab, cols = 80, rows = 24) =>
+  invoke<{ tab: TabId; pane: PaneId }>("open_tab", {
+    workspace: t.workspace ?? null,
+    name: t.name ?? null,
+    folder: t.folder,
+    account: t.account,
+    show: t.show,
+    notifyTitle: t.notifyTitle ?? null,
+    cols,
+    rows,
+  });
+/** Whether there is such a folder (`~/work` or absolute). */
+export const folderExists = (folder: string) => invoke<boolean>("folder_exists", { folder });
+
 export const closeTab = (tab: TabId) => invoke<void>("close_tab", { tab });
 
 export const focusTab = (tab: TabId) => invoke<void>("focus_tab", { tab });
@@ -527,3 +556,84 @@ export const chatAccount = (pane: PaneId, account: AccountId, session: string | 
  *  goes on on the account; without one, only the shell changes over. */
 export const termAccount = (pane: PaneId, account: AccountId, session: string | null) =>
   invoke<void>("term_account", { pane, account, session });
+
+// -- scheduled runs (src-tauri/src/schedule.rs), run by schedules.svelte.ts
+
+/** The file, and whether this amux is the one to run what is in it. */
+export const schedulesLoad = () => invoke<{ owner: boolean; data: unknown; note: string }>("schedules_load");
+export const schedulesSave = (data: unknown) => invoke<void>("schedules_save", { data });
+/** Run a schedule's command. `out`: all it printed; `why`: why it failed. */
+export const scheduleCommand = (command: string, folder: string) =>
+  invoke<{ ok: boolean; out: string; why: string }>("schedule_command", { command, folder });
+/** A run is over: tell of it on its tab, as `kind` (null: the person ended it,
+ *  nothing to tell) and under the name that tab was opened with. Without a tab
+ *  (`pane` null) it went wrong, and `title` and `body` go to the desktop. */
+export const scheduleAlert = (pane: PaneId | null, kind: "done" | "attention" | null, title: string, body: string) =>
+  invoke<void>("schedule_alert", { pane, kind, title, body });
+
+// -- work folders, `git worktree` (src-tauri/src/worktrees.rs)
+
+export interface WorkRepo {
+  /** The main folder. */
+  path: string;
+  name: string;
+  /** The branch work ends up in: chosen, else guessed. */
+  base: string | null;
+  /** What else it could be, most recent commit first. */
+  branches: string[];
+}
+export type WorkTreeWhy =
+  | { kind: "merged"; base: string }
+  | { kind: "content"; base: string }
+  | { kind: "pushed" }
+  | { kind: "locked"; ours: boolean; reason: string }
+  | { kind: "busy"; what: string }
+  | { kind: "open" }
+  | { kind: "nested" }
+  | { kind: "recent"; minutes: number }
+  | { kind: "changes" }
+  /** `tip`: the last of them, for a branch that saves them. */
+  | { kind: "left"; count: number; tip: string }
+  | { kind: "commits" }
+  | { kind: "unknown"; error: string };
+export interface WorkTree {
+  path: string;
+  name: string;
+  /** `WorkRepo.path`. */
+  repo: string;
+  branch: string | null;
+  /** 지워도 됨, 확인하고 지우기, 남겨 둠. */
+  verdict: "free" | "check" | "keep";
+  why: WorkTreeWhy;
+  /** Files that are not as they were committed, new ones too. */
+  changes: number;
+  /** Commits that are only on this computer. */
+  commits: number;
+  changed_ms: number;
+}
+/** Something git does not track; a folder ends in `/`. */
+export interface LooseFile {
+  path: string;
+  bytes: number;
+  /** How many files that is. */
+  files: number;
+  /** When the last of them changed. */
+  changed_ms: number;
+}
+export interface WorkTreeContents {
+  /** What the disk gets back. */
+  freed: number;
+  /** Tools make these again. */
+  rebuilt: LooseFile[];
+  /** Nobody does. */
+  lost: LooseFile[];
+}
+export const worktreesList = (roots: string[], bases: Record<string, string>) =>
+  invoke<{ repos: WorkRepo[]; trees: WorkTree[] }>("worktrees_list", { roots, bases });
+/** Slow for a big folder. */
+export const worktreeContents = (path: string) => invoke<WorkTreeContents>("worktree_contents", { path });
+/** `agreed`: the `lost` the person saw. Refused when anything changed since. */
+export const worktreeRemove = (path: string, base: string | null, agreed: LooseFile[]) =>
+  invoke<void>("worktree_remove", { path, base, agreed });
+/** 늘 남겨 둠 (git's lock on the folder), or 풀기. */
+export const worktreeKeep = (path: string, keep: boolean) => invoke<void>("worktree_keep", { path, keep });

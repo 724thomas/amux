@@ -51,9 +51,11 @@
   const path = $derived(item.path ?? fields.file_path ?? fields.notebook_path ?? "");
   const phase = $derived(
     item.done
-      ? item.isError
-        ? "error"
-        : "applied"
+      ? item.refused
+        ? "refused"
+        : item.isError
+          ? "error"
+          : "applied"
       : item.awaiting
         ? "awaiting"
         : item.inputDone
@@ -65,6 +67,7 @@
     awaiting: "승인 대기",
     running: "적용 중",
     applied: "적용됨",
+    refused: "거부됨",
     error: "실패",
   };
   const label = $derived(
@@ -105,7 +108,7 @@
   const open = $derived(chosen ?? phase === "error");
 </script>
 
-<div class="edit {phase}">
+<div class="edit {phase}" class:error={item.isError}>
   <button class="head" onclick={() => (chosen = !open)} title="눌러서 접기/펼치기">
     <span class="icon">
       {#if phase === "writing"}✍{:else if phase === "awaiting"}⏸{:else if phase === "running"}<span class="spin"
@@ -126,7 +129,7 @@
         {:else}
           <div class="muted">바뀐 줄이 없습니다.</div>
         {/if}
-      {:else if item.isError}
+      {:else if phase === "error"}
         <pre class="err">{clip(item.result ?? "", 4000)}</pre>
       {:else if item.name === "Write" || item.name === "NotebookEdit"}
         {@const t = tail(fields.content ?? fields.new_source ?? "", 40)}

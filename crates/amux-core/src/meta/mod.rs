@@ -63,9 +63,11 @@ fn foreground_pid(pane: &Pane) -> Option<u32> {
     Some(crate::win_proc::tree().newest_child(shell).unwrap_or(shell))
 }
 
+/// A command run with sudo is root's, and does not let us see where it is. The
+/// shell it was typed in does.
 #[cfg(not(windows))]
-fn resolve_cwd(_pane: &Pane, fg_pid: Option<u32>) -> Option<PathBuf> {
-    fg_pid.and_then(cwd::process_cwd)
+fn resolve_cwd(pane: &Pane, fg_pid: Option<u32>) -> Option<PathBuf> {
+    fg_pid.and_then(cwd::process_cwd).or_else(|| pane.child_pid().and_then(cwd::process_cwd))
 }
 
 /// Windows needs one extra step, because a PowerShell prompt sitting idle
@@ -99,4 +101,48 @@ fn resolve_cwd(pane: &Pane, fg_pid: Option<u32>) -> Option<PathBuf> {
     // Nothing has run yet: the shell has not moved from where it was spawned,
     // so its own directory is the right answer.
     fg_pid.and_then(cwd::process_cwd)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Not a test: a command that, like one run with sudo, does not let us see
+    /// where it is. The test below runs it in a pane.
+    #[test]
+    #[ignore]
+    fn hidden() {
+        extern "C" {
+            fn prctl(option: i32, value: u64) -> i32;
+        }
+        const PR_SET_DUMPABLE: i32 = 4;
+        // SAFETY: it takes two numbers and touches no memory.
+        assert_eq!(unsafe { prctl(PR_SET_DUMPABLE, 0) }, 0);
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_we_cannot_look_into_is_where_its_shell_is() {
+        let engine = crate::Engine::new();
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let (_ws, _tab, id) = engine.create_workspace(None, None, Some(dir.clone()), 80, 24).unwrap();
+        let pane = engine.pane(id).unwrap();
+        let this = std::env::current_exe().unwrap();
+        // With a space before it, it stays out of the shell's history.
+        let line = format!(" '{}' --ignored --exact meta::tests::hidden\n", this.display());
+        engine.write_pane(id, line.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let hidden = |pid: u32| {
+            let line = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            line.contains("meta::tests::hidden") && cwd::process_cwd(pid).is_none()
+        };
+        while !pane.shell_pid().is_some_and(hidden) {
+            assert!(Instant::now() < deadline, "it never ran: {}", pane.term.read_screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(compute(&pane).cwd, Some(dir.to_string_lossy().into_owned()));
+        engine.shutdown();
+    }
 }

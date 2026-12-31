@@ -15,8 +15,8 @@
     activeTab,
     activeWorkspace,
     broadcast,
-    canRestoreSession,
     confirmCloseTab,
+    dialogs,
     historySearch,
     palette,
     focusTerm,
@@ -119,7 +119,7 @@
     // The second way into a restore (the first is the card on the empty main
     // area). Kept here so a user who dismissed the card, or who already opened
     // a workspace by hand, can still bring the old arrangement back.
-    if (canRestoreSession() && restoreOffer.summary) {
+    if (restoreOffer.summary) {
       const saved = restoreOffer.summary;
       out.push({
         kind: "action",
@@ -133,6 +133,18 @@
       label: "🕘 지난 대화 검색",
       detail: "Ctrl+Shift+H — 지난 Claude 대화를 내용으로 찾아 읽습니다",
       run: () => (historySearch.open = true),
+    });
+    out.push({
+      kind: "action",
+      label: "⏰ 예약",
+      detail: "정해 둔 시각에 자동으로 일 시키기(매일, 매시간 반복, 스케줄, schedule), 지난 실행 보기",
+      run: () => (dialogs.open = "schedules"),
+    });
+    out.push({
+      kind: "action",
+      label: "🗂 작업 폴더",
+      detail: "git worktree(워크트리) 폴더 정리와 삭제. 지워도 되는 이유를 보고 직접 지우기",
+      run: () => (dialogs.open = "worktrees"),
     });
     // Route through the sidebar prompt rather than creating one outright, so
     // every entry point asks for the workspace and first-tab names alike.
@@ -207,7 +219,10 @@
     const scored: { it: Item; s: number }[] = [];
     for (const it of items) {
       const s = fuzzyScore(q, it.label + " " + (it.detail ?? ""));
-      if (s >= 0) scored.push({ it, s });
+      // An action called just that comes first: 예약 opens the schedules, not
+      // the workspace of that name.
+      const called = it.kind === "action" && it.label.replace(/^\P{L}+/u, "") === q;
+      if (s >= 0) scored.push({ it, s: called ? s + 10 : s });
     }
     scored.sort((a, b) => b.s - a.s);
     return scored.slice(0, 60).map((x) => x.it);

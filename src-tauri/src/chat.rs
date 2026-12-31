@@ -13,10 +13,14 @@
 //! stream are the ones the engine needs for the pane's agent status:
 //! - `system/init` carries the conversation id → saved with the layout.
 //! - `control_request` / `can_use_tool` means Claude waits for the person →
-//!   `attention`. Claude Code fires no `Notification` hook in this mode, so
-//!   nothing else would ever flag the wait.
+//!   `attention`. Claude Code's `Notification` hook says so too, but some 6 s
+//!   later, and not everybody has it.
 //! - A turn that ends other than in success (an interrupt) fires no `Stop`
 //!   hook either → quiet `idle`.
+//! - With any `result` a turn is over, whatever hooks tell of it →
+//!   `Engine::turn_over`.
+//! - `control_cancel_request` takes back what it waited for →
+//!   `Engine::request_over`.
 //!
 //! Everything else comes from the user's Claude Code hooks, which do fire
 //! here (SessionStart, UserPromptSubmit, PostToolUse, Stop). They reach the
@@ -34,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use amux_core::pane::Pane;
-use amux_core::Engine;
+use amux_core::{Engine, CHAT_TITLE};
 use amux_protocol::{env_keys, NotifyKind, PaneId};
 use serde::Serialize;
 use serde_json::Value;
@@ -238,7 +242,9 @@ fn log_line(log: &Option<Arc<Mutex<std::fs::File>>>, dir: &str, line: &str) {
 /// goes out right away too (Claude Code takes its running commands down on it
 /// and its transcript is already on disk, so the conversation can be resumed).
 fn begin_stop(proc: &ChatProc) {
-    if let Ok(mut stdin) = proc.stdin.lock() {
+    // Not while `chat_write` has it, which may wait for a Claude that no longer
+    // reads. That ends with the process.
+    if let Ok(mut stdin) = proc.stdin.try_lock() {
         stdin.take();
     }
     // Already reaped: the pid may belong to someone else by now.
@@ -345,7 +351,7 @@ fn status_signal(value: &Value) -> Option<(NotifyKind, Option<String>, Option<St
                     .unwrap_or(tool);
                 format!("{tool} 승인 요청: {what}")
             };
-            Some((NotifyKind::Attention, Some("Claude 채팅".into()), Some(body)))
+            Some((NotifyKind::Attention, Some(CHAT_TITLE.into()), Some(body)))
         }
         "result" if value["subtype"] != "success" => Some((NotifyKind::Idle, None, None)),
         _ => None,
@@ -491,12 +497,18 @@ pub fn chat_start(
                             log_line(&log, "out", &line);
                             if let Ok(value) = serde_json::from_str::<Value>(&line) {
                                 if value["type"] == "system" && value["subtype"] == "init" {
+                                    engine.turn_begun(pane);
                                     if let Some(session) = value["session_id"].as_str() {
                                         let _ = engine.set_claude_session(pane, Some(session.into()));
                                     }
                                 }
                                 if let Some((kind, title, body)) = status_signal(&value) {
                                     engine.notify_pane(pane, kind, title, body);
+                                }
+                                match value["type"].as_str() {
+                                    Some("result") => engine.turn_over(pane),
+                                    Some("control_cancel_request") => engine.request_over(pane),
+                                    _ => {}
                                 }
                             }
                             let _ = app.emit(
@@ -510,13 +522,18 @@ pub fn chat_start(
                 let code = child.wait().ok().and_then(|s| s.code());
                 exited.store(true, Ordering::SeqCst);
                 log_line(&log, "exit", &format!("{code:?}"));
-                // Drop our entry only if it is still this generation.
-                if let Ok(mut map) = chats.0.lock() {
+                // Drop our entry only if it is still this generation. A newer
+                // one took over some 0.5 s ago: it may well be at work, or
+                // waiting for the person, and this end says nothing about it.
+                let newer = chats.0.lock().is_ok_and(|mut map| {
                     if map.get(&pane).is_some_and(|p| p.gen == gen) {
                         map.remove(&pane);
                     }
+                    map.contains_key(&pane)
+                });
+                if !newer {
+                    engine.notify_pane(pane, NotifyKind::Idle, None, None);
                 }
-                engine.notify_pane(pane, NotifyKind::Idle, None, None);
                 let _ = app.emit(
                     "chat:event",
                     ChatEvent {
@@ -537,8 +554,10 @@ pub fn chat_start(
     Ok(gen)
 }
 
-/// Write one JSON line to the chat's stdin. The frontend builds the line.
-#[tauri::command]
+/// Write one JSON line to the chat's stdin. The frontend builds the line. Not on
+/// the main thread: a long one has to wait until Claude is up and reads it, and
+/// all of amux would wait with it.
+#[tauri::command(async)]
 pub fn chat_write(
     engine: State<'_, Arc<Engine>>,
     chats: State<'_, Arc<Chats>>,
@@ -565,8 +584,11 @@ pub fn chat_write(
     // UserPromptSubmit hook lands) also opens the turn, so an `attention`
     // that follows is read as a real mid-turn wait.
     if let Ok(value) = serde_json::from_str::<Value>(&line) {
+        if value["type"] == "user" {
+            engine.turn_begun(pane);
+        }
         if matches!(value["type"].as_str(), Some("user" | "control_response")) {
-            engine.notify_pane(pane, NotifyKind::Progress, None, None);
+            engine.notify_pane(pane, NotifyKind::Progress, Some(CHAT_TITLE.into()), None);
         }
     }
     Ok(())
@@ -747,5 +769,27 @@ mod tests {
         assert_eq!(status_signal(&interrupted).unwrap().0, NotifyKind::Idle);
         let ok: Value = serde_json::json!({ "type": "result", "subtype": "success" });
         assert!(status_signal(&ok).is_none());
+    }
+
+    /// Closing a chat happens on the main thread: with a line that its Claude does
+    /// not read, all of amux would stand still.
+    #[test]
+    #[cfg(unix)]
+    fn a_chat_that_reads_nothing_can_be_stopped() {
+        let mut child = Command::new("sleep").arg("20").stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let proc = ChatProc { gen: 1, pid: child.id(), stdin: Arc::clone(&stdin), exited: Arc::default(), log: None };
+        let (tell, writing) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut stdin = stdin.lock().unwrap();
+            tell.send(()).unwrap();
+            stdin.as_mut().unwrap().write_all(&[b'x'; 1_000_000])
+        });
+        writing.recv().unwrap();
+        let begun = std::time::Instant::now();
+        begin_stop(&proc);
+        assert!(writer.join().unwrap().is_err());
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        child.wait().unwrap();
     }
 }

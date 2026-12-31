@@ -93,6 +93,8 @@ export type ChatItem =
       resultKind: string | null;
       result: string | null;
       isError: boolean;
+      /** Not allowed, and nobody was asked: known once the turn is over. */
+      refused?: boolean;
       done: boolean;
       /** `fileSeq` when this call finished: a file view loaded at or after it
        *  already shows what the call did. */
@@ -137,7 +139,12 @@ export type ChatItem =
       ok: boolean;
       interrupted: boolean;
       subtype: string;
+      /** What went wrong, when it did and nobody stopped it. */
+      error: string | null;
       durationMs: number | null;
+      /** Tools Claude was refused in this turn without anybody being asked
+       *  (`result.permission_denials`; mode `dontAsk`). */
+      denied: { name: string; input: Record<string, unknown> }[];
     }
   | { id: number; kind: "notice"; tone: "info" | "error"; text: string }
   /** The account ran out of quota and the turn stopped. */
@@ -891,6 +898,19 @@ function endedByLimit(m: ChatModel, obj: Json): boolean {
   return obj.api_error_status == null || obj.api_error_status === 429;
 }
 
+/** The turn's refused calls that nobody was asked about, marked in their rows
+ *  too: what the person said no to on a card is in Claude's list as well. */
+function refused(m: ChatModel, denials: Json): { name: string; input: Record<string, unknown> }[] {
+  const asked = new Set(m.items.map((i) => (i.kind === "permission" || i.kind === "question" ? i.toolUseId : null)));
+  return (Array.isArray(denials) ? denials : [])
+    .filter((d: Json) => !asked.has(d.tool_use_id))
+    .map((d: Json) => {
+      const row = m.items[m.toolIds[d.tool_use_id]];
+      if (row?.kind === "tool") row.refused = true;
+      return { name: String(d.tool_name), input: d.tool_input ?? {} };
+    });
+}
+
 function applyResult(m: ChatModel, obj: Json) {
   finishStreaming(m);
   m.compacting = false;
@@ -898,21 +918,22 @@ function applyResult(m: ChatModel, obj: Json) {
   const subtype = String(obj.subtype ?? "");
   const ok = subtype === "success" && obj.is_error !== true;
   const interrupted = !ok && m.interrupting;
+  const said = typeof obj.result === "string" ? obj.result.trim() : "";
+  const error = ok || interrupted ? null : said || subtype;
   push(m, {
     kind: "turn",
     ok,
     interrupted,
     subtype,
+    error,
     durationMs: typeof obj.duration_ms === "number" ? obj.duration_ms : null,
+    denied: refused(m, obj.permission_denials),
   });
-  if (!ok && !interrupted && endedByLimit(m, obj)) {
+  if (error !== null && endedByLimit(m, obj)) {
     const { window, resetsAt } = m.limited ?? { window: null, resetsAt: null };
     push(m, { kind: "account", why: "limit", account: m.account, window, resetsAt });
   } else {
-    if (!ok && !interrupted) {
-      const why = typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : subtype;
-      notice(m, "error", `이번 차례가 오류로 끝났습니다: ${why}`);
-    }
+    if (error !== null) notice(m, "error", `이번 차례가 오류로 끝났습니다: ${error}`);
     if (m.limited) notice(m, "error", `사용 한도에 걸렸습니다 (${m.limited.window ?? "종류를 알 수 없음"}).`);
   }
   m.limited = null;

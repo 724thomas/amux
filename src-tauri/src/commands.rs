@@ -1,8 +1,9 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use amux_core::history::{projects_dir, Conversation, HistoryIndex, Hit};
 use amux_core::session::{ResumePrefs, SavedSession, SessionSummary};
-use amux_core::Engine;
+use amux_core::{Engine, NewTab};
 use amux_protocol::{PaneId, Snapshot, SplitAxis, TabId, WorkspaceId};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::State;
@@ -194,6 +195,64 @@ pub fn new_tab(
         .new_tab(workspace, name, cols, rows)
         .map(|(tab, _pane)| tab)
         .map_err(err)
+}
+
+/// `folder` as the person wrote it (`~`, `~/work`, `/srv/app/`), when there is
+/// such a folder. Without the slash at the end: Claude Code has the folders the
+/// person trusts by their names.
+pub(crate) fn existing_folder(folder: &str) -> Result<PathBuf, String> {
+    let folder = folder.trim();
+    let path = match folder.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            amux_protocol::home_dir().ok_or("홈 폴더를 알 수 없습니다")?.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(folder),
+    };
+    if path.is_absolute() && path.is_dir() {
+        Ok(path.components().collect())
+    } else {
+        Err(format!("폴더가 없습니다: {folder}"))
+    }
+}
+
+/// Whether the folder in a form is one (see [`existing_folder`]).
+#[tauri::command]
+pub async fn folder_exists(folder: String) -> bool {
+    existing_folder(&folder).is_ok()
+}
+
+#[derive(serde::Serialize)]
+pub struct OpenedTab {
+    tab: TabId,
+    pane: PaneId,
+}
+
+/// Open a tab in `folder` on `account`, in front (`show`) or behind what is on
+/// screen. See `NewTab` for `workspace` and `notify_title`. Fails rather than
+/// falling back to the home folder or to the person's own login.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn open_tab(
+    engine: Eng<'_>,
+    workspace: Option<String>,
+    name: Option<String>,
+    folder: String,
+    account: Option<String>,
+    show: bool,
+    notify_title: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<OpenedTab, String> {
+    let cwd = Some(existing_folder(&folder)?);
+    let wanted = account.clone();
+    let tab = NewTab { workspace, name, cwd, account, show, notify_title };
+    let (_, tab, pane) = engine.open_tab(tab, cols, rows).map_err(err)?;
+    // An account that is gone leaves the pane on the own login.
+    if *engine.pane(pane).map_err(err)?.claude_account.lock() != wanted {
+        let _ = engine.close_tab(tab);
+        return Err("그 Claude 계정을 쓸 수 없습니다".into());
+    }
+    Ok(OpenedTab { tab, pane })
 }
 
 #[tauri::command]

@@ -8,6 +8,7 @@
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import type { PaneId } from "../ipc";
   import { paneInfo, paneOnScreen } from "../state.svelte";
+  import { splitMessage } from "../schedule";
   import { settings } from "../settings.svelte";
   import {
     answerPermission,
@@ -38,7 +39,7 @@
   import { dockBack, popOut, popout } from "./popout.svelte";
   import { renderMarkdown } from "./markdown";
   import { clip, inputJson, seconds, shortPath, toolSummary } from "./format";
-  import { ctxPercent, limitsShown, limitsText, remaining, tone } from "./meter";
+  import { ctxPercent, LIMIT_LABEL, limitsShown, limitsText, remaining, tone } from "./meter";
   import { knownWindow, usageFeed, watchUsage } from "./usage.svelte";
   import { historyRows } from "./history";
   import { stepDiff } from "./subagents";
@@ -217,12 +218,6 @@
   });
 
   // ---- cards about the account (out of quota, somebody else's conversation) ----
-  const LIMIT_LABEL: Record<string, string> = {
-    five_hour: "5시간",
-    seven_day: "주간",
-    seven_day_opus: "주간 Opus",
-    seven_day_sonnet: "주간 Sonnet",
-  };
   /** Sent to Claude on the account the person picks on a limit card. The
    *  message that ran into the limit is in the conversation already. */
   const GO_ON = "한도에 걸려 멈춘 작업을 이어서 해 줘.";
@@ -293,7 +288,7 @@
 
   // ---- what is drawn: the last few exchanges; older ones as you scroll up ----
   // Every drawn item makes each screen update of WebKit dearer (measured with
-  // target/perf/wk_bench.py: a key cost 2ms at 252 items, 26ms at 2,004), and
+  // scripts/perf/wk_bench.py: a key cost 2ms at 252 items, 26ms at 2,004), and
   // the whole app shares that one thread, so a long chat used to slow typing
   // until amux froze. The conversation itself (`m.items`) stays whole: only
   // the drawing is limited, so files, edits and Claude's memory are untouched.
@@ -460,6 +455,7 @@
   $effect(() => {
     void s?.draft;
     void settings.fontSize;
+    void onScreen; // a chat begun behind what is on screen had no height then
     queueMicrotask(autosize);
   });
 
@@ -487,8 +483,9 @@
    *  a walk starts, so streaming never pays for it. */
   function earlierPrompts(): string[] {
     const all: string[] = [];
-    for (const r of histRows) if (r.kind === "user") all.push(r.text);
-    for (const it of m?.items ?? []) if (it.kind === "user") all.push(it.text);
+    // Not what a schedule attached to its task: that is up to 60,000 characters.
+    for (const r of histRows) if (r.kind === "user") all.push(splitMessage(r.text).task);
+    for (const it of m?.items ?? []) if (it.kind === "user") all.push(splitMessage(it.text).task);
     const seen = new Set<string>();
     const list: string[] = [];
     for (let i = all.length - 1; i >= 0; i--) {
@@ -809,6 +806,22 @@
   {/if}
 {/snippet}
 
+{#snippet userMessage(text: string)}
+  {@const { task, parts } = splitMessage(text)}
+  <div class="user">{task}</div>
+  {#if parts.length}
+    <details class="tool">
+      <summary>먼저 실행한 명령의 결과 ({parts.map((p) => p.title).join(", ")})</summary>
+      <div class="tool-body">
+        {#each parts as p (p.title)}
+          <div class="small part">{p.title}</div>
+          <pre>{p.text}</pre>
+        {/each}
+      </div>
+    </details>
+  {/if}
+{/snippet}
+
 {#if s && m}
   <div class="chat" style="--chat-fs: {settings.fontSize}px" bind:clientHeight={chatHeight}>
     <header>
@@ -936,7 +949,7 @@
             {#each histRows.slice(histFirst) as r, j (histFirst + j)}
               {@const i = histFirst + j}
               {#if r.kind === "user"}
-                <div class="user">{r.text}</div>
+                {@render userMessage(r.text)}
               {:else if r.kind === "text"}
                 <div class="md" use:diagrams={true}>{@html renderMarkdown(r.text)}</div>
               {:else if r.kind === "tool"}
@@ -987,7 +1000,7 @@
         {/if}
         {#each shownItems as item (item.id)}
           {#if item.kind === "user"}
-            <div class="user">{item.text}</div>
+            {@render userMessage(item.text)}
           {:else if item.kind === "assistant"}
             {#if item.text.trim() || item.streaming}
               <div class="md" class:streaming={item.streaming} use:diagrams={item.final && !item.streaming}>
@@ -1016,11 +1029,12 @@
                 {#if item.subSteps > 0}
                   <span class="tool-sub">하위 {item.subSteps}단계{item.subLast ? `, ${item.subLast}` : ""}</span>
                 {/if}
+                {#if item.refused}<span class="tool-sub">거부됨</span>{/if}
               </button>
               {#if expanded[item.id]}
                 <div class="tool-body">
                   {@render toolInput(item.name, item.input)}
-                  {#if item.result != null}
+                  {#if item.result != null && !item.refused}
                     <div class="muted small">결과</div>
                     <pre class="result" class:err={item.isError}>{clip(item.result, 8000) || "(빈 결과)"}</pre>
                   {/if}
@@ -1095,6 +1109,18 @@
             </div>
           {:else if item.kind === "turn"}
             <div class="turn" class:bad={!item.ok && !item.interrupted}><span>{turnLabel(item)}</span></div>
+            {#if item.denied.length}
+              {@const all = item.denied.map((d) => `${d.name} ${toolSummary(d.name, d.input, cwd)}`.trim())}
+              <div class="small refused" title={all.join("\n")}>
+                허용되지 않아 하지 못한 일 {all.length}개:
+                {#each all.slice(0, 3) as one, i (i)}{i ? ", " : ""}<code>{one}</code>{/each}{all.length > 3
+                  ? `, 그 밖에 ${all.length - 3}개`
+                  : ""}
+                {#if m.permissionMode === "dontAsk"}
+                  <div>하려면 위의 '미리 허용된 것만'을 '매번 묻기'로 바꾸고 다시 시켜 주세요.</div>
+                {/if}
+              </div>
+            {/if}
           {:else if item.kind === "notice"}
             <div class="notice {item.tone}">{item.text}</div>
           {:else if item.kind === "account"}
@@ -1642,6 +1668,10 @@
   .tool.err {
     border-color: color-mix(in srgb, var(--red) 50%, transparent);
   }
+  .tool summary {
+    padding: 4px 8px;
+    cursor: pointer;
+  }
   .tool-head {
     display: flex;
     align-items: baseline;
@@ -1841,6 +1871,19 @@
   }
   .turn.bad {
     color: var(--red);
+  }
+  .part,
+  .refused {
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    color: var(--text-2, var(--muted));
+  }
+  .refused code {
+    padding: 0.05em 0.35em;
+    font-family: ui-monospace, "JetBrains Mono", "D2Coding", monospace;
+    color: var(--text);
+    background: var(--surface-2);
+    border-radius: 4px;
   }
   .notice {
     white-space: pre-wrap;

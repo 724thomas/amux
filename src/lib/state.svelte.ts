@@ -67,7 +67,7 @@ export function focusTerm(pane: PaneId | null | undefined) {
   // here (snapshot listener, palette, sidebar), and one happening behind the
   // close confirmation or the conversation search must not pull the keyboard
   // out from under it. Both hand it back themselves when they close.
-  if (closeConfirm.open || historySearch.open) return;
+  if (closeConfirm.open || historySearch.open || dialogs.open) return;
   // A pane showing a structured chat takes the keyboard in its composer; the
   // terminal under it is inert and could not take it anyway.
   if (focusChat(pane)) return;
@@ -184,7 +184,8 @@ export const restoreOffer = $state<{
   mode: ResumeMode;
 }>({ summary: null, dismissed: false, busy: false, effort: null, mode: "ask" });
 
-/** Whether the restore card / palette entry should be on offer right now. */
+/** Whether the restore card should be on offer right now. The palette's entry
+ *  stays after "나중에". */
 export function canRestoreSession(): boolean {
   return restoreOffer.summary !== null && !restoreOffer.dismissed;
 }
@@ -283,7 +284,7 @@ export const statusRank = (s: string): number =>
  *  a guard against one that died without its meta saying so (in two weeks of
  *  real ones, the longest silence of a subagent that went on to finish was
  *  39 minutes, and none was left unmarked). */
-const SUBAGENT_SILENCE_MS = 60 * 60_000;
+export const SUBAGENT_SILENCE_MS = 60 * 60_000;
 
 /** A subagent of the Claude in this pane is still working, as its subagent
  *  column sees it (the column looks at every pane, hidden tabs included). */
@@ -351,8 +352,12 @@ export const broadcast = $state<{ on: boolean }>({ on: false });
 export const palette = $state<{ open: boolean }>({ open: false });
 
 // 지난 대화 검색 (Ctrl+Shift+H): search past Claude conversations and read one
-// in a read-only viewer. Transient.
-export const historySearch = $state<{ open: boolean }>({ open: false });
+// in a read-only viewer. `session`: open at that conversation. Transient.
+export const historySearch = $state<{ open: boolean; session: string | null }>({ open: false, session: null });
+
+// The big dialogs, one at a time: 예약 (SchedulesDialog.svelte) and 작업 폴더
+// (WorktreesDialog.svelte). Transient.
+export const dialogs = $state<{ open: "schedules" | "worktrees" | null }>({ open: null });
 
 // New-workspace title prompt: creating a workspace (via the sidebar "+" button
 // or Ctrl+Shift+N) always opens an inline title input first — no workspace is

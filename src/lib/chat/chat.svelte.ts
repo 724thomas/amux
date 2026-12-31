@@ -29,7 +29,8 @@ import {
   type SubEntry,
 } from "../ipc";
 import { accountName, accountOf, agreedToMove, loadAccounts, takeAccounts } from "../accounts.svelte";
-import { app, askClose, paneInfo, recordCommand, restoreOffer, tabOfPane } from "../state.svelte";
+import { splitMessage } from "../schedule";
+import { app, askClose, paneInfo, recordCommand, restoreOffer, SUBAGENT_SILENCE_MS, tabOfPane } from "../state.svelte";
 import { subs } from "./subagentColumn.svelte.js";
 import { lastTermOf } from "./subagentLinks.svelte";
 import { running } from "./subagents";
@@ -89,6 +90,9 @@ export interface ChatSession {
   /** A new conversation not yet begun in Claude Code's own UI: its first
    *  message names it there first (see `nameBeforeFirst`). */
   nameFirst: boolean;
+  /** The person wrote here themselves, or went on in the terminal under it,
+   *  where they may have (see `runChat`). */
+  wrote: boolean;
 }
 
 export interface ChatHistory {
@@ -106,7 +110,7 @@ export interface ChatHistory {
  *  start flag, not CLAUDE_CODE_EFFORT_LEVEL: that variable pins it for the
  *  whole session and the effort menu's live changes would do nothing; with
  *  the flag they still apply. `max` itself is a start flag only, Claude
- *  ignores it as a setting (claude 2.1.339, target/perf/effort-probe.py). */
+ *  ignores it as a setting (claude 2.1.339, scripts/perf/effort-probe.py). */
 const START_EFFORT = "max";
 
 function newSession(model: ChatModel = createModel()): ChatSession {
@@ -123,6 +127,7 @@ function newSession(model: ChatModel = createModel()): ChatSession {
     history: null,
     effortPick: START_EFFORT,
     nameFirst: false,
+    wrote: false,
   };
 }
 
@@ -167,6 +172,101 @@ const starting = new Map<PaneId, Promise<void>>();
 let seq = 0;
 const requestId = (kind: string) => `amux-${kind}-${Date.now().toString(36)}-${++seq}`;
 
+/** What ended a conversation amux began by itself (`runChat`). */
+export type ChatEnd =
+  /** It is done; the last `turn` in it says how that went. */
+  | "turn"
+  /** It went well, and a command still runs in the background. */
+  | "left"
+  /** So it did, but a subagent or the like there no longer says anything. */
+  | "silent"
+  /** Its Claude ended, or did not start. */
+  | "exit"
+  /** The person closed the chat, */
+  | "closed"
+  /** began another conversation in it, */
+  | "new"
+  /** started its Claude again (another effort), */
+  | "restarted"
+  /** or closed its tab. */
+  | "gone";
+/** The conversations somebody waits for the end of. */
+const begun = new Map<
+  ChatModel,
+  {
+    tell: (how: ChatEnd) => void;
+    /** What is at work in the background, by kind; null: nothing was yet. */
+    tasks: string[] | null;
+    /** When its Claude last said anything, or was waiting for the person. */
+    heard: number;
+    /** When it was last looked at, whether it is over. */
+    looked: number;
+    /** When it is to be woken to go on, as it asked (`ScheduleWakeup`); 0: not. */
+    wake: number;
+    timer?: ReturnType<typeof setInterval>;
+  }
+>();
+/** The first thing to end it is what ended it. */
+function ended(m: ChatModel, how: ChatEnd) {
+  const run = begun.get(m);
+  begun.delete(m);
+  clearInterval(run?.timer);
+  run?.tell(how);
+}
+
+/** What `lookForEnd` reads in a line of Claude's. */
+interface EndLine {
+  type?: unknown;
+  subtype?: unknown;
+  tasks?: { task_type: string; ambient?: boolean }[];
+  message?: { content?: string | { tool_use_id?: string }[] };
+}
+
+/** With a turn, the conversation is over too, unless it sent a subagent or a
+ *  command to the background, or asked to be woken. The end of one starts
+ *  another turn, some 20 ms after it or after the turn it came in the middle of;
+ *  or none, when that turn took it in, or the person stopped it (claude
+ *  2.1.358). So then it is over once none is left and nothing has followed, or
+ *  once nothing was heard for half an hour when only commands are left (they say
+ *  nothing, and a dev server never ends), for an hour with anything else (see
+ *  SUBAGENT_SILENCE_MS). */
+function lookForEnd(m: ChatModel, line: EndLine | null) {
+  const run = begun.get(m);
+  if (!run) return;
+  run.heard = run.looked = Date.now();
+  // A turn begins: it is awake. Before that time it is the person's.
+  if (line?.subtype === "init" && run.heard > run.wake - 5000) run.wake = 0;
+  const results = line?.type === "user" ? line.message?.content : null;
+  for (const { tool_use_id = "" } of Array.isArray(results) ? results : []) {
+    const call = m.items[m.toolIds[tool_use_id]];
+    if (call?.kind !== "tool" || call.name !== "ScheduleWakeup" || call.isError) continue;
+    // Claude Code makes it a minute at least, and an hour at most.
+    const { stop, delaySeconds } = call.input as { stop?: boolean; delaySeconds: number };
+    run.wake = stop ? 0 : run.heard + Math.min(Math.max(delaySeconds, 60), 3600) * 1000;
+  }
+  if (line?.subtype === "background_tasks_changed") {
+    // `ambient`: Claude Code itself does not count it as work.
+    run.tasks = (line.tasks ?? []).filter((t) => !t.ambient).map((t) => t.task_type);
+  } else if (line?.type !== "result") return;
+  const look = () => {
+    const now = Date.now();
+    // Not looked at for so long, the computer was asleep, and its Claude too.
+    if (now - run.looked > 5 * 60_000) run.heard += now - run.looked;
+    run.looked = now;
+    const last = m.items.findLast((i) => i.kind === "turn");
+    if (!last || m.pendingTurns > 0) return;
+    const tasks = run.tasks ?? [];
+    const commands = !run.wake && tasks.every((t) => t === "local_bash");
+    const quiet = now - Math.max(run.heard, run.wake);
+    if (!(tasks.length || run.wake) || !last.ok) ended(m, "turn");
+    else if (m.status === "waiting") run.heard = now;
+    else if (quiet > (commands ? 30 * 60_000 : SUBAGENT_SILENCE_MS)) ended(m, commands ? "left" : "silent");
+  };
+  clearInterval(run.timer);
+  if (run.tasks || run.wake) run.timer = setInterval(look, 3000);
+  else look();
+}
+
 function handle(s: ChatSession, ev: ChatEventPayload) {
   if (ev.kind === "line") {
     let obj: unknown;
@@ -181,11 +281,13 @@ function handle(s: ChatSession, ev: ChatEventPayload) {
     if ((obj as { type?: unknown } | null)?.type === "result") {
       rememberWindow(s.model.ctxModel ?? s.model.model, s.model.ctxWindow);
     }
+    lookForEnd(s.model, obj as EndLine | null);
   } else if (ev.kind === "stderr") {
     applyStderr(s.model, ev.data);
   } else if (ev.kind === "exit") {
     applyExit(s.model, ev.data);
     s.gen = null;
+    ended(s.model, "exit");
   }
 }
 
@@ -196,6 +298,7 @@ export function initChats() {
   initSubPanels();
   listening ??= listen<ChatEventPayload>("chat:event", (e) => {
     const ev = e.payload;
+    if (ev.kind === "exit") sending.delete(ev.gen);
     const s = chats.byPane[ev.pane];
     if (!s) return;
     if (s.gen === null) {
@@ -340,6 +443,8 @@ function startProcess(
   if (pending) return pending;
   const s = chats.byPane[pane];
   if (!s) return Promise.resolve();
+  // Work in the background goes with the process it is in.
+  if (s.model.userSeq > 0) ended(s.model, "restarted");
   const run = (async () => {
     s.gen = null;
     s.model.status = "starting";
@@ -383,6 +488,7 @@ function startProcess(
       const other = String(e).match(/^other-account:(.*)$/);
       if (other) noteOtherAccount(s.model, other[1]);
       else pushNotice(s.model, "error", `채팅을 시작하지 못했습니다: ${e}`);
+      ended(s.model, "exit");
     }
   })();
   starting.set(pane, run);
@@ -485,6 +591,7 @@ function takeOver(pane: PaneId, session: string, ended: boolean) {
     panel: old?.panel ?? "auto",
     closedAt: old?.closedAt ?? 0,
     tookOver: ended,
+    wrote: old?.wrote ?? false,
     history: { session, state: "loading", entries: [], omitted: 0, compacted: false, error: null },
   };
   const s = chats.byPane[pane];
@@ -509,7 +616,9 @@ export async function closeChat(pane: PaneId) {
   // Taken over from the terminal's Claude: give the conversation back there.
   const giveBack = s?.tookOver ? s.model.sessionId : null;
   if (s) {
+    ended(s.model, "closed");
     s.open = false;
+    s.wrote = true;
     s.closedAt = Date.now();
     s.tookOver = false;
     // Forget the process now; its late `exit` line then finds no match.
@@ -551,6 +660,7 @@ export function toggleChat(pane: PaneId | null | undefined) {
 export async function newConversation(pane: PaneId) {
   const s = chats.byPane[pane];
   if (!s) return openChat(pane);
+  ended(s.model, "new");
   const keep = { model: s.model.model, permissionMode: s.model.permissionMode, models: s.model.models, commands: s.model.commands };
   try {
     await chatStop(pane);
@@ -576,7 +686,7 @@ export async function newConversation(pane: PaneId) {
 /** Why `pane`'s Claude cannot change accounts now; null when it can. The
  *  account is fixed when a Claude starts, so changing it ends the running one,
  *  and that must not cut anything off. */
-function chatBusy(pane: PaneId, m: ChatModel): string | null {
+export function chatBusy(pane: PaneId, m: ChatModel): string | null {
   if (m.status === "starting") return "Claude 를 시작하는 중이라";
   if (m.status !== "exited" && (m.status !== "idle" || m.pendingTurns > 0)) return "Claude 가 일하는 중이라";
   return agentsBusy(pane, m.sessionId) ? "Claude 가 맡긴 서브에이전트가 아직 일하는 중이라" : null;
@@ -670,10 +780,21 @@ export async function restartChat(pane: PaneId) {
   await startProcess(pane, s.model.sessionId);
 }
 
+/** The last line on its way to each running Claude, by `gen`. The app takes every
+ *  call by itself, so the next one would get ahead of a line that is still to be
+ *  read. */
+const sending = new Map<number, Promise<void>>();
+
 async function write(pane: PaneId, obj: unknown): Promise<void> {
-  const s = chats.byPane[pane];
-  if (!s || s.gen === null) throw new Error("채팅이 실행 중이 아닙니다");
-  await chatWrite(pane, s.gen, JSON.stringify(obj));
+  const gen = chats.byPane[pane]?.gen ?? null;
+  if (gen === null) throw new Error("채팅이 실행 중이 아닙니다");
+  const line = JSON.stringify(obj);
+  const sent = (sending.get(gen) ?? Promise.resolve()).then(() => chatWrite(pane, gen, line));
+  sending.set(
+    gen,
+    sent.catch(() => {}),
+  );
+  await sent;
 }
 
 /** `note`: what the answer should be read as, when the subtype alone does not
@@ -704,29 +825,68 @@ async function respond(pane: PaneId, id: string, response: Record<string, unknow
   }
 }
 
-/** Send one user message. Starts (or restarts) Claude first when needed, and
- *  names a new conversation before its first message (nameBeforeFirst);
- *  while a turn runs, the message queues and runs right after it. */
+/** Send one message of the person's. Starts (or restarts) Claude first when
+ *  needed, and names a new conversation before its first message
+ *  (nameBeforeFirst); while a turn runs, the message queues and runs right
+ *  after it. */
 export async function sendMessage(pane: PaneId, text: string): Promise<boolean> {
   const s = chats.byPane[pane];
   const body = text.trim();
   if (!s || !body) return false;
-  if (s.gen === null) await startProcess(pane, s.model.sessionId);
+  s.wrote = true;
+  // `gen` is known a moment before the start is over: who waited for that
+  // (`runChat`) goes first.
+  if (s.gen === null || starting.has(pane)) await startProcess(pane, s.model.sessionId);
   if (s.gen === null) return false;
   await nameBeforeFirst(pane, s);
   if (s.gen === null) return false;
+  return post(pane, s, body);
+}
+
+/** Hand a message to the Claude that runs. */
+async function post(pane: PaneId, s: ChatSession, body: string): Promise<boolean> {
   noteUserSent(s.model, body);
   try {
     await write(pane, { type: "user", message: { role: "user", content: body } });
     // Into the pane's command log too, the one the terminal's typed commands
     // go to: the strip at the top shows it in either mode. Only once sent: a
-    // failed send puts the text back in the composer to send again.
-    recordCommand(pane, body);
+    // failed send puts the text back in the composer to send again. Without
+    // the outputs a schedule attaches to its task.
+    recordCommand(pane, splitMessage(body).task);
     return true;
   } catch (e) {
     noteSendFailed(s.model, String(e));
     return false;
   }
+}
+
+/** Begin a conversation in a pane just made, with nobody at the keyboard:
+ *  `text` is its first message. Resolves when it has ended. */
+export async function runChat(
+  pane: PaneId,
+  setup: { model: string | null; permissionMode: string; effort: string },
+  text: string,
+): Promise<{ model: ChatModel; how: ChatEnd }> {
+  await paneReady(pane);
+  // As if the files panel had been closed in this request: nobody asked for
+  // it to open.
+  const fresh = { ...createModel(), model: setup.model, permissionMode: setup.permissionMode };
+  chats.byPane[pane] = { ...newSession(fresh), effortPick: setup.effort, holdSeq: 1 };
+  const s = chats.byPane[pane];
+  const m = s.model;
+  const end = new Promise<ChatEnd>((tell) => begun.set(m, { tell, tasks: null, heard: 0, looked: 0, wake: 0 }));
+  await startProcess(pane, null);
+  if (s.gen !== null) await nameBeforeFirst(pane, s);
+  // Not when something ended it meanwhile. What the person wrote meanwhile
+  // waits for the naming too, and goes after this.
+  if (!begun.has(m) || s.gen === null || !(await post(pane, s, text.trim()))) ended(m, "exit");
+  let how = await end;
+  if (how === "exit") {
+    // Closing a tab ends its Claude too, and that may be heard of first.
+    await new Promise((r) => setTimeout(r, 500));
+    if (!paneInfo(pane)) how = "gone";
+  }
+  return { model: m, how };
 }
 
 export type PermissionChoice = "allow" | "allowRemember" | "deny";
@@ -807,7 +967,11 @@ export async function setEffort(pane: PaneId, level: string) {
 /** Drop the chats of panes that no longer exist (the processes are already
  *  stopped by the app when their pane closes). */
 export function pruneChats(alive: Set<PaneId>) {
-  for (const id of Object.keys(chats.byPane)) if (!alive.has(id)) delete chats.byPane[id];
+  for (const id of Object.keys(chats.byPane)) {
+    if (alive.has(id)) continue;
+    ended(chats.byPane[id].model, "gone");
+    delete chats.byPane[id];
+  }
 }
 
 // Keyboard routing: a chat view registers how to focus its composer, so an

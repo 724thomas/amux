@@ -5,6 +5,7 @@
   // for finding and re-reading. Keyboard-first, also fully clickable:
   //   list    type to search, ↑/↓ choose, Enter open, Esc close
   //   viewer  Enter / Shift+Enter next / previous match, Esc back to the list
+  // Opened at one conversation (열기 in 예약), Esc goes back there instead.
   import { onMount, tick } from "svelte";
   import {
     historyConversation,
@@ -12,7 +13,8 @@
     type HistoryConversation,
     type HistoryHit,
   } from "./ipc";
-  import { activePane, focusTerm, historySearch } from "./state.svelte";
+  import { activePane, dialogs, focusTerm, historySearch } from "./state.svelte";
+  import { splitMessage } from "./schedule";
   import { normPath } from "./chat/paths";
 
   let query = $state("");
@@ -31,6 +33,9 @@
   let current = $state(0);
   let viewerEl = $state<HTMLDivElement>();
   const matchSet = $derived(new Set(matchAt));
+
+  /** Opened at one conversation (열기 in 예약): being read, shown, or not there. */
+  let direct = $state<"opening" | "shown" | "missing" | null>(historySearch.session ? "opening" : null);
 
   const terms = $derived(query.trim().toLowerCase().split(/\s+/).filter(Boolean));
 
@@ -69,7 +74,14 @@
     // Whatever opened the search may move the keyboard once more (the palette
     // focuses the terminal right after running an action); claim it back.
     const refocus = setTimeout(() => input?.focus(), 0);
-    return () => clearTimeout(refocus);
+    // A search brings the index up to date: without one, a conversation that
+    // ended just now is not in it.
+    const { session } = historySearch;
+    if (session) void searchHistory("", 1).catch(() => {}).then(() => openHit({ session, first_match: null }));
+    return () => {
+      clearTimeout(refocus);
+      historySearch.session = null;
+    };
   });
 
   function close() {
@@ -77,9 +89,17 @@
     void tick().then(() => focusTerm(activePane()));
   }
 
-  async function openHit(hit: HistoryHit | undefined) {
+  /** Esc, to where this was opened from. */
+  function leave() {
+    if (!direct) return close();
+    historySearch.open = false;
+    dialogs.open = "schedules";
+  }
+
+  async function openHit(hit: Pick<HistoryHit, "session" | "first_match"> | undefined) {
     if (!hit) return;
     const conv = await historyConversation(hit.session).catch(() => null);
+    if (direct === "opening") direct = conv ? "shown" : "missing";
     if (!conv) return;
     const words = terms;
     viewTerms = words;
@@ -96,7 +116,8 @@
     scrollToCurrent();
   }
 
-  function backToList() {
+  function back() {
+    if (direct === "shown") return leave();
     conversation = null;
     void tick().then(() => input?.focus());
   }
@@ -119,7 +140,7 @@
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
-      close();
+      leave();
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       selected = Math.min(selected + 1, hits.length - 1);
@@ -141,7 +162,7 @@
     e.stopPropagation();
     if (e.key === "Escape") {
       e.preventDefault();
-      backToList();
+      back();
     } else if (e.key === "Enter") {
       e.preventDefault();
       step(e.shiftKey ? -1 : 1);
@@ -192,6 +213,8 @@
   }
 </script>
 
+{#snippet marked(text: string)}{#each segments(text, viewTerms) as s, k (k)}{#if s.hit}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}{/snippet}
+
 <div class="hs-backdrop" onpointerdown={close} role="presentation">
   <div
     class="hs"
@@ -210,7 +233,11 @@
   >
     {#if conversation}
       <div class="hv-head">
-        <button class="hv-back" onclick={backToList} title="목록으로 (Esc)">← 목록</button>
+        {#if direct === "shown"}
+          <button class="hv-back" onclick={back} title="예약으로 (Esc)">← 예약</button>
+        {:else}
+          <button class="hv-back" onclick={back} title="목록으로 (Esc)">← 목록</button>
+        {/if}
         <div class="hv-title">
           <span class="hv-name">{conversation.title ?? "(제목 없음)"}</span>
           <span class="hv-meta">
@@ -227,6 +254,7 @@
       </div>
       <div class="hv-body" bind:this={viewerEl} tabindex="-1">
         {#each conversation.messages as m, i (i)}
+          {@const { task, parts } = splitMessage(m.text)}
           <div
             class="hv-msg {m.role}"
             class:match={matchSet.has(i)}
@@ -239,7 +267,17 @@
             </div>
             <!-- Kept on one line: the text is pre-wrap, so template whitespace
                  inside this div would show up as a leading blank line. -->
-            <div class="hv-text">{#each segments(m.text, viewTerms) as s, k (k)}{#if s.hit}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</div>
+            <div class="hv-text">{@render marked(task)}</div>
+            {#if parts.length}
+              <!-- Open when what was searched for is in there. -->
+              <details open={parts.some((p) => viewTerms.some((w) => p.text.toLowerCase().includes(w)))}>
+                <summary>먼저 실행한 명령의 결과 ({parts.map((p) => p.title).join(", ")})</summary>
+                {#each parts as p (p.title)}
+                  <div class="hv-part">{p.title}</div>
+                  <div class="hv-text">{@render marked(p.text)}</div>
+                {/each}
+              </details>
+            {/if}
           </div>
         {/each}
       </div>
@@ -253,7 +291,10 @@
         spellcheck="false"
         autocomplete="off"
       />
-      <div class="hs-list" bind:this={listEl}>
+      {#if direct && !terms.length}
+        <div class="hs-empty">{direct === "opening" ? "대화를 여는 중…" : "그 대화의 기록을 찾지 못했습니다"}</div>
+      {/if}
+      <div class="hs-list" class:hidden={direct === "opening"} bind:this={listEl}>
         {#each hits as hit, i (hit.session)}
           <button
             class="hs-item"
@@ -325,6 +366,9 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .hs-list.hidden {
+    display: none;
   }
   .hs-item {
     display: flex;
@@ -486,5 +530,21 @@
     word-break: break-word;
     user-select: text;
     cursor: text;
+  }
+  /* What a schedule attached to its task. */
+  details {
+    margin-top: 6px;
+    padding: 4px 10px;
+    font-size: 0.78rem;
+    color: var(--text-2);
+    border: 1px solid var(--border-2);
+    border-radius: 6px;
+  }
+  summary {
+    cursor: pointer;
+  }
+  .hv-part {
+    margin-top: 8px;
+    color: var(--text-2);
   }
 </style>

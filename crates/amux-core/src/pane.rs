@@ -91,6 +91,10 @@ pub struct Pane {
     /// it sees "foreground is the shell" and resolves every hook-set
     /// processing/waiting status straight back to idle.
     pub chat: AtomicBool,
+    /// A turn of that chat is on, by what goes to its Claude and comes from it.
+    /// `turn_active` is also set by what goes on between two turns: a subagent in
+    /// the background was allowed to do something, or has done it.
+    pub chat_turn: AtomicBool,
     /// The sweeper saw the hook-managed app gone for one tick while a turn was
     /// in flight. A process snapshot can fail for a tick and make a live app
     /// look exited, so the mid-turn verdict waits for a second tick.
@@ -103,6 +107,10 @@ pub struct Pane {
     /// been answered yet (0 = none). Unlike the `waiting` chip, merely looking
     /// at the pane does not clear it: only Claude moving on does.
     pub unanswered_since_ms: AtomicU64,
+    /// While a scheduled run is on in this pane: the schedule's name. It titles
+    /// the notifications instead of what the hook or the chat calls them
+    /// ("Claude Code"). `Engine::run_ended` takes it.
+    pub notify_title: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +170,9 @@ impl Pane {
         cmd.env(env_keys::PANE_ID, id.to_string());
         cmd.env(env_keys::WORKSPACE_ID, workspace.to_string());
         cmd.env(env_keys::SOCKET, amux_protocol::default_socket_name());
+        // What the tests type is not for the person's own history.
+        #[cfg(test)]
+        cmd.env("HISTFILE", "/dev/null");
         let (account, env) = account.unzip();
         for (key, value) in env.into_iter().flatten() {
             match value {
@@ -208,9 +219,11 @@ impl Pane {
             claude_account: Mutex::new(account.clone()),
             shell_account: Mutex::new(account),
             chat: AtomicBool::new(false),
+            chat_turn: AtomicBool::new(false),
             exit_seen: AtomicBool::new(false),
             ended_mid_turn: AtomicBool::new(false),
             unanswered_since_ms: AtomicU64::new(0),
+            notify_title: Mutex::new(None),
         });
 
         // Reader thread: PTY → term state → tail buffer → sink.

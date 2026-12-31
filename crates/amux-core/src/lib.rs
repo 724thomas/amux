@@ -37,4 +37,4 @@ pub mod win_proc;
 #[cfg(feature = "usage")]
 pub mod usage;
 
-pub use engine::{Engine, EngineError, EngineEvent};
+pub use engine::{Engine, EngineError, EngineEvent, NewTab, CHAT_TITLE};

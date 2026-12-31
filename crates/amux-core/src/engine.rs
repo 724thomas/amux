@@ -126,6 +126,12 @@ impl Workspaces {
 
 const HISTORY_CAP: usize = 200;
 
+/// The title of amux's `StopFailure` hook (scripts/install-claude-hooks.py).
+const TURN_FAILED: &str = "Claude API 오류";
+/// The title of what a chat tells by itself (src-tauri/src/chat.rs): it is never
+/// late, as what a hook tells may be.
+pub const CHAT_TITLE: &str = "Claude 채팅";
+
 /// Milliseconds since the Unix epoch, never 0 (0 means "unset" in atomics).
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -145,6 +151,24 @@ const RESUME_READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// short conversation, or a machine where "Don't ask me again" was chosen)
 /// costs the others nothing.
 const RESUME_DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A tab that starts in a folder of its own choosing instead of taking after
+/// the pane on screen (see [`Engine::open_tab`]).
+#[derive(Default)]
+pub struct NewTab {
+    /// The first workspace of this name, made when there is none. `None`: the
+    /// one on screen.
+    pub workspace: Option<String>,
+    pub name: Option<String>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub account: Option<String>,
+    /// Bring it to the front. Behind, it leaves the workspace, the tab and so
+    /// the keyboard where they are.
+    pub show: bool,
+    /// For a scheduled run: what its notifications are titled, until
+    /// [`Engine::run_ended`] (see `Pane::notify_title`).
+    pub notify_title: Option<String>,
+}
 
 /// Scratch state threaded through a restore's walk of one tab's saved tree.
 #[derive(Default)]
@@ -272,6 +296,20 @@ impl Engine {
         cols: u16,
         rows: u16,
     ) -> Result<(WorkspaceId, TabId, PaneId), EngineError> {
+        self.add_workspace(account, name, tab_name, cwd, cols, rows, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_workspace(
+        self: &Arc<Self>,
+        account: Option<String>,
+        name: Option<String>,
+        tab_name: Option<String>,
+        cwd: Option<std::path::PathBuf>,
+        cols: u16,
+        rows: u16,
+        show: bool,
+    ) -> Result<(WorkspaceId, TabId, PaneId), EngineError> {
         let ws_id = WorkspaceId::new();
         let tab_id = TabId::new();
         let pane = self.spawn_pane(ws_id, tab_id, cols, rows, cwd, account)?;
@@ -291,7 +329,10 @@ impl Engine {
             ws_id,
             WorkspaceState { name, tabs, active_tab: tab_id, tab_created_count: 1 },
         );
-        ws.active = Some(ws_id);
+        // Something has to be on screen: the only workspace is, shown or not.
+        if show || ws.active.is_none() {
+            ws.active = Some(ws_id);
+        }
         drop(ws);
         self.notify_state_changed();
         Ok((ws_id, tab_id, pane.id))
@@ -391,7 +432,54 @@ impl Engine {
         rows: u16,
     ) -> Result<(TabId, PaneId), EngineError> {
         let cwd = self.visible_pane(workspace)?.and_then(|p| p.meta.lock().cwd.clone()).map(Into::into);
+        self.add_tab(account, workspace, name, cwd, cols, rows, true)
+    }
 
+    /// Open a tab in a given folder, in front of what is on screen or behind
+    /// it. The pane knows its folder at once, not only after the next look at
+    /// its shell, so a chat started in it right away starts there.
+    pub fn open_tab(
+        self: &Arc<Self>,
+        tab: NewTab,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(WorkspaceId, TabId, PaneId), EngineError> {
+        let NewTab { workspace, name, cwd, account, show, notify_title } = tab;
+        let home = {
+            let ws = self.workspaces.read();
+            match &workspace {
+                Some(title) => ws.map.iter().find(|(_, s)| s.name == *title).map(|(id, _)| *id),
+                None => ws.active,
+            }
+        };
+        let folder = cwd.clone();
+        let opened = match home {
+            Some(id) => {
+                let (tab, pane) = self.add_tab(account, id, name, cwd, cols, rows, show)?;
+                (id, tab, pane)
+            }
+            None => self.add_workspace(account, workspace, name, cwd, cols, rows, show)?,
+        };
+        let pane = self.pane(opened.2)?;
+        if let Some(folder) = folder {
+            pane.meta.lock().cwd.get_or_insert(folder.to_string_lossy().into_owned());
+        }
+        *pane.notify_title.lock() = notify_title;
+        self.notify_state_changed();
+        Ok(opened)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_tab(
+        self: &Arc<Self>,
+        account: Option<String>,
+        workspace: WorkspaceId,
+        name: Option<String>,
+        cwd: Option<std::path::PathBuf>,
+        cols: u16,
+        rows: u16,
+        show: bool,
+    ) -> Result<(TabId, PaneId), EngineError> {
         let tab_id = TabId::new();
         let pane = self.spawn_pane(workspace, tab_id, cols, rows, cwd, account)?;
         let mut ws = self.workspaces.write();
@@ -413,8 +501,10 @@ impl Engine {
                 active_pane: pane.id,
             },
         );
-        state.active_tab = tab_id;
-        ws.active = Some(workspace);
+        if show {
+            state.active_tab = tab_id;
+            ws.active = Some(workspace);
+        }
         drop(ws);
         self.notify_state_changed();
         Ok((tab_id, pane.id))
@@ -644,15 +734,33 @@ impl Engine {
         // straggler and must not resurrect `processing`.
         const DONE_GRACE: Duration = Duration::from_secs(2);
 
+        // In a scheduled run Claude Code's hooks announce nothing. A turn's end
+        // need not be the end (what is done in the background starts another), and
+        // of a failure they know no more than `rate_limit`: `run_ended` tells.
+        let in_run = pane.notify_title.lock().is_some();
+        // And a chat has told of a request some 6 s before `Notification` does.
+        let asked = pane.chat.load(Ordering::SeqCst) && pane.unanswered_since_ms.load(Ordering::SeqCst) != 0;
+        let told = match title.as_deref() {
+            Some(TURN_FAILED) => in_run,
+            Some("Notification") => in_run || asked,
+            _ => false,
+        };
+
         match kind {
             NotifyKind::Attention | NotifyKind::Bell => {
                 // Mid-turn → a genuine permission/input request (waiting). But on
                 // a hook-managed pane whose turn already ended, this is Claude's
                 // idle "waiting for your input" notification firing after the
                 // task finished — it must not flip `processed` back to waiting.
-                if pane.hook_managed.load(Ordering::SeqCst)
-                    && !pane.turn_active.load(Ordering::SeqCst)
-                {
+                // Unless a chat asks: a subagent in the background may, when the
+                // turn that sent it is over. Or this is how that turn failed, and
+                // `run_ended` has not told of it.
+                let idle = match title.as_deref() {
+                    Some(CHAT_TITLE) => false,
+                    Some(TURN_FAILED) => in_run || (*pane.last_done_at.lock()).is_some_and(|t| t.elapsed() < DONE_GRACE),
+                    _ => true,
+                };
+                if idle && pane.hook_managed.load(Ordering::SeqCst) && !pane.turn_active.load(Ordering::SeqCst) {
                     self.notify_state_changed();
                     return;
                 }
@@ -671,10 +779,12 @@ impl Engine {
                 self.set_pane_status(&pane, PaneStatus::Waiting);
             }
             NotifyKind::Progress => {
-                // Drop a same-turn straggler arriving just after `done`.
-                let straggler =
-                    (*pane.last_done_at.lock()).is_some_and(|t| t.elapsed() < DONE_GRACE);
-                if straggler {
+                // Drop a same-turn straggler arriving just after `done`. Not in a
+                // scheduled run, where it may open the next turn. A straggler does
+                // no harm there, `run_ended` has the last word. Nor what the person
+                // just wrote or answered in a chat.
+                let may_be_late = !in_run && title.as_deref() != Some(CHAT_TITLE);
+                if may_be_late && (*pane.last_done_at.lock()).is_some_and(|t| t.elapsed() < DONE_GRACE) {
                     return;
                 }
                 pane.hook_managed.store(true, Ordering::SeqCst);
@@ -690,6 +800,12 @@ impl Engine {
             NotifyKind::Done => {
                 pane.hook_managed.store(true, Ordering::SeqCst);
                 pane.turn_active.store(false, Ordering::SeqCst);
+                // Not the end of a scheduled run: a subagent may still be at work in
+                // the background, or have asked for something.
+                if in_run {
+                    self.notify_state_changed();
+                    return;
+                }
                 pane.unanswered_since_ms.store(0, Ordering::SeqCst);
                 pane.ended_mid_turn.store(false, Ordering::SeqCst);
                 *pane.last_done_at.lock() = Some(std::time::Instant::now());
@@ -702,6 +818,7 @@ impl Engine {
                 // hook-managed — no work in flight, heuristic stands down.
                 pane.hook_managed.store(true, Ordering::SeqCst);
                 pane.turn_active.store(false, Ordering::SeqCst);
+                pane.chat_turn.store(false, Ordering::SeqCst);
                 pane.unanswered_since_ms.store(0, Ordering::SeqCst);
                 pane.ended_mid_turn.store(false, Ordering::SeqCst);
                 *pane.last_done_at.lock() = None;
@@ -713,11 +830,83 @@ impl Engine {
         }
 
         // The user is already looking at this pane — announce nothing.
-        if visible {
+        if visible || told {
             self.notify_state_changed();
             return;
         }
         self.announce(&pane, id, kind, title, body);
+    }
+
+    /// The chat in a pane is at a turn: a message goes to it, or it has begun one
+    /// by itself (what it left at work in the background has reported).
+    pub fn turn_begun(&self, id: PaneId) {
+        if let Ok(pane) = self.pane(id) {
+            pane.chat_turn.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The chat in a pane is through with a turn. Claude Code's hooks know more of
+    /// how that went, and tell it a moment before or after this. But not everybody
+    /// has all of them (`StopFailure` is a late one), and without a word the pane
+    /// would stay `processing`.
+    pub fn turn_over(&self, id: PaneId) {
+        let Ok(pane) = self.pane(id) else { return };
+        pane.turn_active.store(false, Ordering::SeqCst);
+        pane.chat_turn.store(false, Ordering::SeqCst);
+        let at_work = *pane.status.lock() == PaneStatus::Processing;
+        // A scheduled run may go on, `run_ended` tells.
+        if at_work && pane.notify_title.lock().is_none() {
+            self.set_pane_status(&pane, PaneStatus::Idle);
+            self.notify_state_changed();
+        }
+    }
+
+    /// The chat in a pane takes back what it asked: the person stopped it at the
+    /// card, say. Between two turns nothing else tells that it is through.
+    pub fn request_over(&self, id: PaneId) {
+        let Ok(pane) = self.pane(id) else { return };
+        pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+        *pane.waiting_since.lock() = None;
+        let waits = *pane.status.lock() == PaneStatus::Waiting;
+        if waits {
+            self.set_pane_status(&pane, PaneStatus::Processing);
+        }
+        if !pane.chat_turn.load(Ordering::SeqCst) {
+            self.turn_over(id);
+        }
+        self.notify_state_changed();
+    }
+
+    /// The scheduled run in a pane is over: announce it once, as `kind` (`None`:
+    /// the person ended it). From here on it is a chat like any other.
+    pub fn run_ended(&self, id: PaneId, kind: Option<NotifyKind>, body: String) {
+        let Ok(pane) = self.pane(id) else { return };
+        let title = pane.notify_title.lock().take();
+        match kind {
+            // With only the background at work there is no turn whose end would
+            // still tell.
+            None if !pane.chat_turn.load(Ordering::SeqCst) => return self.turn_over(id),
+            None => return,
+            Some(NotifyKind::Done) => return self.notify_pane(id, NotifyKind::Done, title, Some(body)),
+            Some(_) => {}
+        }
+        // It went wrong: that waits for the person like a request does, but the
+        // turn is over. A `StopFailure` hook still on its way has nothing to add
+        // (see `notify_pane`).
+        let visible = self.pane_visible_and_focused(id);
+        pane.turn_active.store(false, Ordering::SeqCst);
+        pane.unanswered_since_ms.store(0, Ordering::SeqCst);
+        *pane.waiting_since.lock() = (!visible).then(std::time::Instant::now);
+        *pane.last_done_at.lock() = Some(std::time::Instant::now());
+        // Claude did not even start: without this the idle shell would soon
+        // read as "finished" (`sweep_status`).
+        pane.ended_mid_turn.store(!visible && !pane.chat.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.set_pane_status(&pane, if visible { PaneStatus::Idle } else { PaneStatus::Waiting });
+        if visible {
+            self.notify_state_changed();
+        } else {
+            self.announce(&pane, id, NotifyKind::Attention, title, Some(body));
+        }
     }
 
     /// The noisy half of a notification: badge, desktop notification, ring and
@@ -731,7 +920,12 @@ impl Engine {
         title: Option<String>,
         body: Option<String>,
     ) {
-        let title = title.unwrap_or_else(|| crate::notify::default_title(kind).to_string());
+        let title = pane
+            .notify_title
+            .lock()
+            .clone()
+            .or(title)
+            .unwrap_or_else(|| crate::notify::default_title(kind).to_string());
         *pane.notification.lock() = Some(PaneNotification {
             kind,
             title: Some(title.clone()),
@@ -1011,6 +1205,7 @@ impl Engine {
         if !on {
             pane.hook_managed.store(false, Ordering::SeqCst);
             pane.turn_active.store(false, Ordering::SeqCst);
+            pane.chat_turn.store(false, Ordering::SeqCst);
             pane.unanswered_since_ms.store(0, Ordering::SeqCst);
             pane.ended_mid_turn.store(false, Ordering::SeqCst);
             *pane.waiting_since.lock() = None;
@@ -1833,6 +2028,224 @@ mod tests {
         engine.shutdown();
     }
 
+    /// A scheduled run out of quota. Where it is installed the `StopFailure` hook
+    /// comes too, some 10 ms before or after `run_ended`: the person hears of it
+    /// once, in our words, and the tab goes on asking for them until they look.
+    #[test]
+    fn a_failed_run_is_announced_once_with_or_without_the_hook() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let (_ws, _tab, bg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let (_ws2, _tab2, fg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(bg).unwrap();
+        wait_shell_only(&pane);
+        engine.set_pane_chat(bg, true).unwrap();
+        let mut events = engine.subscribe();
+        let mut rings = || {
+            std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, EngineEvent::PaneRing(_))).count()
+        };
+        let status = || *pane.status.lock();
+        let hook = || engine.notify_pane(bg, NotifyKind::Attention, Some(TURN_FAILED.into()), Some("rate_limit".into()));
+        let ours = || engine.run_ended(bg, Some(NotifyKind::Attention), "5시간 한도, 11:40에 풀림".into());
+        let begin = |title: Option<&str>| {
+            *pane.notify_title.lock() = title.map(String::from);
+            *pane.last_done_at.lock() = None; // past the 2 s in which a `progress` is a straggler
+            engine.notify_pane(bg, NotifyKind::Progress, None, None);
+            assert_eq!(status(), PaneStatus::Processing);
+        };
+        let run = Some("아침 변경 요약");
+        assert!(include_str!("../../../scripts/install-claude-hooks.py").contains(TURN_FAILED));
+
+        for order in [[&hook as &dyn Fn(), &ours], [&ours, &hook]] {
+            engine.focus_pane(fg).unwrap();
+            begin(run);
+            order.iter().for_each(|tell| tell());
+            assert_eq!((rings(), status()), (1, PaneStatus::Waiting));
+            let told = engine.snapshot().notifications[0].clone();
+            assert_eq!((told.title.as_deref(), told.body.as_deref()), (run, Some("5시간 한도, 11:40에 풀림")));
+            // A tool call's report that comes late does not set it to work again.
+            engine.notify_pane(bg, NotifyKind::Progress, None, None);
+            engine.sweep_status(&pane);
+            engine.sweep_status(&pane);
+            assert_eq!(status(), PaneStatus::Waiting, "it waits for the person");
+
+            // On screen there is nothing to tell.
+            engine.focus_pane(bg).unwrap();
+            begin(run);
+            order.iter().for_each(|tell| tell());
+            assert_eq!((rings(), status()), (0, PaneStatus::Idle));
+        }
+
+        // Claude went away in the middle: `chat.rs` calls the pane idle first.
+        engine.focus_pane(fg).unwrap();
+        begin(run);
+        engine.notify_pane(bg, NotifyKind::Idle, None, None);
+        ours();
+        assert_eq!((rings(), status()), (1, PaneStatus::Waiting));
+
+        // In any other pane the hook is the one to say it. Without it the pane is
+        // at least no longer at work, as it would seem in the middle of a run.
+        let over = || engine.turn_over(bg);
+        for order in [[&hook as &dyn Fn(), &over], [&over, &hook]] {
+            begin(None);
+            order.iter().for_each(|tell| tell());
+            assert_eq!((rings(), status()), (1, PaneStatus::Waiting));
+        }
+        for (title, then) in [(None, PaneStatus::Idle), (run, PaneStatus::Processing)] {
+            begin(title);
+            over();
+            // Changing its account types at the shell under the chat, which beeps.
+            engine.notify_pane(bg, NotifyKind::Bell, None, None);
+            assert_eq!((rings(), status()), (0, then));
+            // A subagent it sent may still ask for something. Answered, and then
+            // ended by the person, it is not at work: there is no turn to end.
+            engine.notify_pane(bg, NotifyKind::Attention, Some(CHAT_TITLE.into()), None);
+            assert_eq!((rings(), status()), (1, PaneStatus::Waiting));
+            engine.notify_pane(bg, NotifyKind::Progress, None, None);
+            engine.run_ended(bg, None, String::new());
+            assert_eq!((rings(), status()), (0, PaneStatus::Idle));
+        }
+        engine.shutdown();
+    }
+
+    /// Claude Code runs a subagent in the background and ends its turn; the
+    /// subagent's report starts another. A scheduled run is announced when all
+    /// of that is over, unless the person ended it. What they ask for in its
+    /// tab from then on, the hook announces as in any other chat.
+    #[test]
+    fn a_scheduled_run_is_announced_once_it_is_over() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        engine.create_workspace(None, None, None, 80, 24).unwrap();
+        for (kind, told, then) in [
+            (Some(NotifyKind::Done), vec!["아침 변경 요약".to_string()], PaneStatus::Processed),
+            (None, vec![], PaneStatus::Idle),
+        ] {
+            let run = NewTab { notify_title: Some("아침 변경 요약".into()), ..NewTab::default() };
+            let (_, _, id) = engine.open_tab(run, 80, 24).unwrap();
+            let pane = engine.pane(id).unwrap();
+            engine.set_pane_chat(id, true).unwrap();
+            // What it was announced as since the last look.
+            let heard = || pane.notification.lock().take().and_then(|n| n.title).into_iter().collect::<Vec<_>>();
+            let turn = || engine.notify_pane(id, NotifyKind::Done, Some("Claude Code".into()), Some("작업이 끝났습니다".into()));
+            let ask = || engine.notify_pane(id, NotifyKind::Attention, Some("Claude 채팅".into()), Some("Write 승인 요청".into()));
+            let begin = || engine.notify_pane(id, NotifyKind::Progress, None, None);
+            begin();
+            turn();
+            assert_eq!((heard(), *pane.status.lock()), (vec![], PaneStatus::Processing));
+            // The subagent asks for something: when that turn is over, or just
+            // before, so that its end comes after it.
+            ask();
+            assert_eq!((heard(), *pane.status.lock()), (vec!["아침 변경 요약".into()], PaneStatus::Waiting));
+            turn();
+            assert_eq!((heard(), *pane.status.lock()), (vec![], PaneStatus::Waiting));
+            // Answered; the next turn starts at once, and asks as well.
+            begin();
+            assert_eq!(*pane.status.lock(), PaneStatus::Processing);
+            ask();
+            assert_eq!((heard(), *pane.status.lock()), (vec!["아침 변경 요약".into()], PaneStatus::Waiting));
+            // The hook repeats it, also after the person had a look and left.
+            for look in [false, true] {
+                if look {
+                    engine.mark_pane_seen(id);
+                }
+                engine.notify_pane(id, NotifyKind::Attention, Some("Notification".into()), Some("Claude needs your permission".into()));
+                assert_eq!((heard(), *pane.status.lock()), (vec![], PaneStatus::Waiting));
+            }
+            begin();
+            turn();
+            assert_eq!(heard(), Vec::<String>::new());
+            engine.run_ended(id, kind, "작업이 끝났습니다".into());
+            assert_eq!((heard(), *pane.status.lock()), (told, then));
+            turn();
+            assert_eq!(heard(), ["Claude Code"]);
+        }
+        engine.shutdown();
+    }
+
+    /// A chat tells of a request itself, and the hook repeats it some 6 s later.
+    /// Answered, or taken back (the person stopped Claude at the card), it no
+    /// longer waits. All of that may be right after a turn's end.
+    #[test]
+    fn a_request_is_announced_once_and_then_over() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        engine.create_workspace(None, None, None, 80, 24).unwrap();
+        for (run, mid_turn, then) in [
+            (None, false, PaneStatus::Idle),
+            (None, true, PaneStatus::Processing),
+            (Some("아침 변경 요약"), false, PaneStatus::Processing),
+        ] {
+            let tab = NewTab { notify_title: run.map(String::from), ..NewTab::default() };
+            let (_, _, id) = engine.open_tab(tab, 80, 24).unwrap();
+            let pane = engine.pane(id).unwrap();
+            let heard = || (pane.notification.lock().take().is_some(), *pane.status.lock());
+            let tell = |kind, title: Option<&str>| engine.notify_pane(id, kind, title.map(String::from), None);
+            engine.set_pane_chat(id, true).unwrap();
+            // A message goes to it (`chat_write`).
+            engine.turn_begun(id);
+            tell(NotifyKind::Progress, Some(CHAT_TITLE));
+            if !mid_turn {
+                tell(NotifyKind::Done, None);
+                engine.turn_over(id);
+                heard();
+            }
+            // One is answered, and the hook tells of what is done then. At the
+            // next the person stops it.
+            for answer in [true, false] {
+                tell(NotifyKind::Attention, Some(CHAT_TITLE));
+                assert_eq!(heard(), (true, PaneStatus::Waiting));
+                tell(NotifyKind::Attention, Some("Notification"));
+                assert_eq!(heard(), (false, PaneStatus::Waiting));
+                if answer {
+                    for title in [Some(CHAT_TITLE), None] {
+                        tell(NotifyKind::Progress, title);
+                        assert_eq!(heard(), (false, PaneStatus::Processing));
+                    }
+                } else {
+                    engine.request_over(id);
+                    assert_eq!(heard(), (false, then));
+                }
+                assert_eq!(pane.unanswered_since_ms.load(Ordering::SeqCst), 0);
+            }
+            // Which ends a scheduled run; in the middle of a turn, that turn's end
+            // is still to come.
+            engine.run_ended(id, None, String::new());
+            assert_eq!(heard(), (false, if mid_turn { PaneStatus::Processing } else { PaneStatus::Idle }));
+        }
+
+        // Of a Claude in the terminal only the hook tells.
+        let (_, _, id) = engine.open_tab(NewTab::default(), 80, 24).unwrap();
+        let pane = engine.pane(id).unwrap();
+        engine.notify_pane(id, NotifyKind::Progress, None, None);
+        for _ in 0..2 {
+            engine.notify_pane(id, NotifyKind::Attention, Some("Notification".into()), None);
+            assert!(pane.notification.lock().take().is_some());
+        }
+        engine.shutdown();
+    }
+
+    /// The chat of a scheduled run did not come up: under it is an idle shell,
+    /// which must not turn "went wrong" into "finished".
+    #[test]
+    fn a_failed_run_without_a_chat_waits_too() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let (_ws, _tab, bg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let (_ws2, _tab2, _fg) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        let pane = engine.pane(bg).unwrap();
+        wait_shell_only(&pane);
+        engine.run_ended(bg, Some(NotifyKind::Attention), "claude 실행 파일을 찾지 못했습니다".into());
+        for _ in 0..3 {
+            engine.sweep_status(&pane);
+        }
+        assert_eq!(*pane.status.lock(), PaneStatus::Waiting);
+        engine.mark_pane_seen(bg);
+        engine.sweep_status(&pane);
+        assert_eq!(*pane.status.lock(), PaneStatus::Idle);
+        engine.shutdown();
+    }
+
     /// F1: a clean exit (SessionEnd → idle before the process goes) is not a crash.
     #[test]
     fn clean_exit_is_not_flagged() {
@@ -2017,6 +2430,60 @@ mod tests {
         // The same move inside one tab is fine.
         assert!(engine.move_pane(pane_a, sibling, SplitAxis::Vertical, true).is_ok());
 
+        engine.shutdown();
+    }
+
+    /// A tab amux opens by itself must not take the screen, or the person's next
+    /// keys land in it.
+    #[test]
+    fn a_tab_opened_behind_leaves_the_screen_alone() {
+        std::env::set_var("AMUX_NO_DESKTOP_NOTIFY", "1");
+        let engine = Engine::new();
+        let folder = std::env::temp_dir();
+        let behind = |show| NewTab {
+            workspace: Some("예약".into()),
+            name: Some("아침 변경 요약".into()),
+            cwd: Some(folder.clone()),
+            show,
+            notify_title: Some("아침 변경 요약".into()),
+            ..NewTab::default()
+        };
+        let on_screen = |engine: &Engine| {
+            let s = engine.snapshot();
+            let ws = s.workspaces.iter().find(|w| Some(w.id) == s.active_workspace).unwrap().clone();
+            (ws.id, ws.active_tab.unwrap())
+        };
+
+        let (mine, my_tab, _) = engine.create_workspace(None, None, None, 80, 24).unwrap();
+        // The workspace is made behind too, then found again by its name.
+        let (home, first, pane) = engine.open_tab(behind(false), 80, 24).unwrap();
+        assert_eq!(on_screen(&engine), (mine, my_tab));
+        let (again, second, _) = engine.open_tab(behind(false), 80, 24).unwrap();
+        assert_eq!((home, on_screen(&engine)), (again, (mine, my_tab)));
+        let tabs = |engine: &Engine| engine.snapshot().workspaces.into_iter().find(|w| w.id == home).unwrap();
+        assert_eq!(tabs(&engine).active_tab, Some(first), "not even its own workspace turns to it");
+
+        // It knows its folder before anybody has looked at its shell.
+        let info = |engine: &Engine| engine.snapshot().panes.into_iter().find(|p| p.id == pane).unwrap();
+        assert_eq!(info(&engine).meta.cwd.as_deref(), folder.to_str());
+        // Its notifications go by its own title, whoever sends them.
+        engine.notify_pane(pane, NotifyKind::Progress, None, None);
+        engine.notify_pane(pane, NotifyKind::Attention, Some("Claude 채팅".into()), Some("Write 승인 요청".into()));
+        assert_eq!(info(&engine).notification.unwrap().title.as_deref(), Some("아침 변경 요약"));
+
+        let (_, third, _) = engine.open_tab(behind(true), 80, 24).unwrap();
+        assert_eq!(on_screen(&engine), (home, third));
+        assert_ne!(second, third);
+        engine.shutdown();
+    }
+
+    /// With nothing else open, something still has to be on screen.
+    #[test]
+    fn the_only_tab_is_on_screen_even_when_opened_behind() {
+        let engine = Engine::new();
+        let (ws, tab, _) = engine.open_tab(NewTab::default(), 80, 24).unwrap();
+        let s = engine.snapshot();
+        assert_eq!((s.active_workspace, s.workspaces[0].active_tab), (Some(ws), Some(tab)));
         engine.shutdown();
     }
 
