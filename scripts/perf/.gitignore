@@ -1,0 +1,4 @@
+# What the scripts leave next to themselves.
+__pycache__/
+demo/restore_token
+demo/pilot-*/
