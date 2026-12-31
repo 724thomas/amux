@@ -812,7 +812,15 @@ function applyControlRequest(m: ChatModel, obj: Json) {
       state: "pending",
     });
   }
+  forgetStop(m);
   m.status = "waiting";
+}
+
+/** A turn begins, or a subagent in the background asks for something between two
+ *  turns. A stop that was pressed while no turn was on (at such a card) gets no
+ *  `result` that would end it, and is not about what comes now. */
+function forgetStop(m: ChatModel) {
+  if (m.pendingTurns === 0) m.interrupting = false;
 }
 
 function applyControlResponse(m: ChatModel, obj: Json) {
@@ -988,6 +996,7 @@ export function applyLine(m: ChatModel, obj: Json) {
         m.cwd = obj.cwd ?? m.cwd;
         // `init` opens every turn. Trust it over our own count: a message
         // queued behind an interrupt still runs, and must not show as idle.
+        forgetStop(m);
         m.pendingTurns = Math.max(m.pendingTurns, 1);
         if (m.status !== "waiting" && m.status !== "exited") m.status = "working";
       } else if (obj.subtype === "status") {
@@ -1107,6 +1116,7 @@ export function editedElsewhere(models: Iterable<FileFeed>, self: FileFeed): Rec
 export function noteUserSent(m: ChatModel, text: string) {
   push(m, { kind: "user", text });
   m.userSeq += 1;
+  forgetStop(m);
   m.pendingTurns += 1;
   m.requesting = true;
   if (m.status !== "waiting") m.status = "working";

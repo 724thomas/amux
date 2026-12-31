@@ -841,6 +841,7 @@ async function eighth() {
     // The stand-in calls no tool right after another.
     const answers = turns(A);
     await sendMessage(A, "고마워");
+    if (n === 0) await expect("after that the next message can be stopped", chats.byPane[A]!.model.interrupting, false);
     await until("it answers", () => turns(A) === answers + 1);
     await sendMessage(A, tool("Agent", { description: "적어 두기", prompt: `${WRITE.replace("made.txt", file)} SLOW`, subagent_type: "general-purpose" }));
     await until("its card", () => pending().length === n + 1);

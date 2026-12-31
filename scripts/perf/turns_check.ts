@@ -4,7 +4,7 @@
 // the shape `/compact` printed (compact-probe.py, 2026-12-07).
 // `bun scripts/perf/turns_check.ts`
 import { readFileSync } from "node:fs";
-import { applyLine, createModel, noteUserSent, type ChatModel } from "../../src/lib/chat/reducer";
+import { applyLine, createModel, noteControlSent, noteUserSent, type ChatModel } from "../../src/lib/chat/reducer";
 
 let failed = 0;
 function eq(what: string, got: unknown, want: unknown) {
@@ -95,6 +95,29 @@ function replay(path: string): { m: ChatModel; trail: string[] } {
   const c = createModel();
   applyLine(c, { type: "user", message: { role: "user", content: "[Request interrupted by user]" } });
   eq("real interrupt still noticed", c.items.some((i) => i.kind === "notice" && (i as { text: string }).text === "중지했습니다."), true);
+}
+
+// -- 4. a stop while no turn is on, at the card of a subagent in the background --
+{
+  const begins: Record<string, (m: ChatModel) => void> = {
+    "the next message": (m) => noteUserSent(m, "msg"),
+    "a turn Claude begins by itself": (m) => applyLine(m, { type: "system", subtype: "init", session_id: "s" }),
+    "the next card": (m) => applyLine(m, { type: "control_request", request_id: "r", request: { subtype: "can_use_tool", tool_name: "Write", input: {} } }),
+  };
+  const [between, within] = [createModel(), createModel()];
+  noteUserSent(within, "msg");
+  for (const m of [between, within]) noteControlSent(m, "stop", "interrupt");
+  eq("stopped between two turns", between.interrupting, true);
+  for (const [what, begin] of Object.entries(begins)) {
+    const m = structuredClone(between);
+    begin(m);
+    eq(`${what} can be stopped again`, m.interrupting, false);
+    begin(within);
+  }
+  eq("a stop in a turn lasts to its end", within.interrupting, true);
+  applyLine(within, { type: "result", subtype: "error_during_execution" });
+  const turn = within.items.findLast((i) => i.kind === "turn");
+  eq("and is what ended it", [within.interrupting, turn?.kind === "turn" && turn.interrupted], [false, true]);
 }
 
 console.log(failed ? `\n${failed} FAILED` : "\nall ok");
